@@ -1,0 +1,2647 @@
+const fs = require('fs');
+const path = require('path');
+const { spawn } = require('child_process');
+const { Client, GatewayIntentBits, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, StringSelectMenuBuilder } = require('discord.js');
+const {
+  joinVoiceChannel,
+  createAudioPlayer,
+  createAudioResource,
+  AudioPlayerStatus,
+  VoiceConnectionStatus,
+  entersState,
+  StreamType,
+} = require('@discordjs/voice');
+
+// --- Token (lido do bot-config.txt, nunca impresso) ---
+const configPath = path.join(__dirname, 'bot-config.txt');
+if (!fs.existsSync(configPath)) {
+  console.error('[ERRO] Arquivo bot-config.txt nao encontrado na pasta do projeto.');
+  process.exit(1);
+}
+const configLines = fs.readFileSync(configPath, 'utf8').split(/\r?\n/);
+function configValue(name) {
+  const line = configLines.find((l) => l.trim().startsWith(name + '='));
+  return line ? line.trim().slice(name.length + 1).trim() : '';
+}
+const TOKEN = configValue('DISCORD_TOKEN');
+let GEMINI_API_KEY = configValue('GEMINI_API_KEY');
+if (!GEMINI_API_KEY) {
+  const geminiPath = path.join(__dirname, 'gemini-key.txt');
+  if (fs.existsSync(geminiPath)) {
+    const line = fs.readFileSync(geminiPath, 'utf8').split(/\r?\n/)
+      .find((l) => l.trim().startsWith('GEMINI_API_KEY='));
+    if (line) GEMINI_API_KEY = line.trim().slice('GEMINI_API_KEY='.length).trim();
+  }
+}
+let GROQ_API_KEY = configValue('GROQ_API_KEY');
+if (!GROQ_API_KEY) {
+  const groqPath = path.join(__dirname, 'groq-key.txt');
+  if (fs.existsSync(groqPath)) {
+    const line = fs.readFileSync(groqPath, 'utf8').split(/\r?\n/)
+      .find((l) => l.trim().startsWith('GROQ_API_KEY='));
+    if (line) GROQ_API_KEY = line.trim().slice('GROQ_API_KEY='.length).trim();
+  }
+}
+if (!TOKEN) {
+  console.error('[ERRO] Linha DISCORD_TOKEN= nao encontrada em bot-config.txt.');
+  process.exit(1);
+}
+
+// Instancia unica: mata a anterior se houver (evita varios bots/prompts)
+try {
+  const lockPath = require('path').join(__dirname, 'golem.pid');
+  if (fs.existsSync(lockPath)) {
+    const pidAntigo = parseInt(fs.readFileSync(lockPath, 'utf8'), 10);
+    if (pidAntigo && pidAntigo !== process.pid) { try { process.kill(pidAntigo); } catch (e) {} }
+  }
+  fs.writeFileSync(lockPath, String(process.pid));
+} catch (e) {}
+
+const client = new Client({
+  intents: [
+    GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildMessages,
+    GatewayIntentBits.MessageContent,
+    GatewayIntentBits.GuildVoiceStates,
+    GatewayIntentBits.GuildMembers,
+    GatewayIntentBits.GuildMessageReactions,
+  ],
+});
+
+// MODO: completo (padrao, PC) | nuvem (servidor 24h, sem musica/cortes) | pc (so musica/cortes)
+const MODO = (process.env.MODO || 'completo').toLowerCase();
+const SO_NUVEM = MODO === 'nuvem';
+const SO_PC = MODO === 'pc';
+
+// ===== v67: versao, atualizacao com aviso e revezamento entre PCs =====
+const VERSAO_ATUAL = 71;
+// TROCAR se o repositorio mudar: manifesto publico {versao, url, notas}
+const URL_ATUALIZACAO = process.env.GOLEM_URL_ATUALIZACAO || 'https://raw.githubusercontent.com/Phadc5/golem-bot/main/versao.json';
+const NOME_PC = require('os').hostname();
+let instanciaAtiva = false; // so vira true apos a trava de revezamento liberar
+let canalControle = null;
+let msgHeartbeat = null;
+let atualizacaoAvisada = 0; // ultima versao ja avisada no Discord (1x por versao)
+let checandoAtualizacao = false;
+let atualizacaoPendente = 0; // v71: versao mais nova conhecida (manifesto/heartbeat/estado)
+let tentativasAtualizacao = {}; // v71: tentativas por versao alvo (anti-loop, max 3)
+let falhasAtualizacao = 0; // v71: falhas seguidas p/ backoff
+let timerRetryAtualizacao = null;
+let gateDesatualizado = false; // v71: reserva forcada por versao maior em outro PC
+// v68: sincronizacao de estado entre PCs (XP/fila/meme/promo/cortes)
+let msgEstado = null;
+let ultimoSyncEstado = 0;
+let syncEstadoTimer = null;
+let syncEstadoIntervalo = null;
+let publicandoEstado = false;
+let ultimoMemeAtual = ''; // espelho em memoria do ultimo-meme.txt (pra mescla)
+let ultimoHashEstado = ''; // v69: nao republica estado igual
+let jaAnunciouPrincipal = false; // v69: anuncio de assumir 1x por processo
+let erroAtualizacaoLogado = false; // v69: falha de manifesto loga 1x e recua
+let ultimaChecagemAtualizacao = 0;
+
+// Uma sessao por servidor: { connection, player, queue, current, textChannel, ytdlp, ffmpeg, advancing }
+const sessions = new Map();
+// --- Visual: cartoes coloridos (embeds) em vez de texto seco ---
+const COR = { musica: 0x8b5cf6, fila: 0x5865f2, ok: 0x57f287, aviso: 0xfee75c, erro: 0xed4245, regras: 0xeb459e, promo: 0xf5a623 };
+function thumbYouTube(url) {
+  const m = String(url || '').match(/(?:v=|youtu\.be\/|shorts\/)([A-Za-z0-9_-]{6,})/);
+  return m ? 'https://i.ytimg.com/vi/' + m[1] + '/hqdefault.jpg' : null;
+}
+function embedMusica(track, titulo) {
+  const e = new EmbedBuilder().setColor(COR.musica)
+    .setTitle(titulo || '🎵 Tocando agora')
+    .setDescription('**' + track.title + '**')
+    .setFooter({ text: 'Golem • Servidor de Live' });
+  const t = thumbYouTube(track.url);
+  if (t) e.setThumbnail(t);
+  if (track.url) e.setURL(track.url);
+  return e;
+}
+function embedSimples(cor, titulo, descricao) {
+  const e = new EmbedBuilder().setColor(cor).setTitle(titulo).setFooter({ text: 'Golem • Servidor de Live' });
+  if (descricao) e.setDescription(descricao);
+  return e;
+}
+
+const MAX_PLAYLIST = 100;
+
+function runYtDlpJson(args) {
+  return new Promise((resolve, reject) => {
+    const proc = spawn('yt-dlp', args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    let out = '';
+    let err = '';
+    const timer = setTimeout(() => {
+      proc.kill('SIGKILL');
+      reject(new Error('yt-dlp demorou demais para responder.'));
+    }, 60000);
+    proc.stdout.on('data', (d) => { out += d.toString(); });
+    proc.stderr.on('data', (d) => { err += d.toString(); });
+    proc.on('error', (e) => { clearTimeout(timer); reject(e); });
+    proc.on('close', (code) => {
+      clearTimeout(timer);
+      if (code !== 0) {
+        return reject(new Error(err.trim().split('\n').pop() || ('yt-dlp saiu com codigo ' + code)));
+      }
+      try {
+        resolve(JSON.parse(out));
+      } catch (e) {
+        reject(new Error('Nao consegui ler a resposta do yt-dlp.'));
+      }
+    });
+  });
+}
+
+
+// Usa o Gemini (camada gratuita) para entender pedidos vagos:
+// "aquela musica do inicio do Homem de Ferro" -> ["AC/DC - Back in Black"]
+const GEMINI_MODELS = ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
+async function interpretWithGemini(query) {
+  if (!GEMINI_API_KEY) return null;
+  const prompt =
+    'Voce ajuda um bot de musica do Discord. O usuario pediu: "' + query + '".\n' +
+    'Identifique a(s) musica(s) que ele quer ouvir. Pode ser descricao vaga, cena de filme, ' +
+    'trecho de letra, clima ou genero.\n' +
+    'Responda SOMENTE com um JSON no formato ["Artista - Titulo"], sem texto extra.\n' +
+    'Se for uma musica especifica, retorne 1 item. Se for um clima/genero, retorne ate 5 musicas conhecidas que combinem.\n' +
+    'Se ja for nome de artista/musica claro, retorne ele mesmo no formato "Artista - Titulo".';
+  for (const model of GEMINI_MODELS) {
+    try {
+      const resp = await fetch(
+        'https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_API_KEY },
+          body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] }),
+        }
+      );
+      if (!resp.ok) {
+        console.error('[GEMINI] ' + model + ' respondeu ' + resp.status);
+        continue;
+      }
+      const data = await resp.json();
+      const text = data.candidates?.[0]?.content?.parts?.map((part) => part.text || '').join('') || '';
+      const match = text.match(/\[[\s\S]*\]/);
+      if (!match) continue;
+      const list = JSON.parse(match[0]).filter((x) => typeof x === 'string' && x.trim());
+      if (list.length) return list.slice(0, 5);
+    } catch (err) {
+      console.error('[GEMINI] Falha com ' + model + ':', err.message);
+    }
+  }
+  return null;
+}
+
+// Transforma o pedido (link, playlist ou nome) numa lista de faixas { title, url }
+async function resolveTracks(query) {
+  const isUrl = /^https?:\/\//i.test(query);
+  const isPlaylist = isUrl && /[?&]list=/.test(query);
+
+  if (isPlaylist) {
+    const data = await runYtDlpJson([
+      '--flat-playlist',
+      '--dump-single-json',
+      '--no-warnings',
+      '--playlist-end', String(MAX_PLAYLIST),
+      query,
+    ]);
+    const entries = (data.entries || []).filter(Boolean);
+    if (!entries.length) throw new Error('A playlist veio vazia ou nao consegui ler ela.');
+    return entries.map((e) => ({
+      title: e.title || 'Sem titulo',
+      url: e.url && e.url.startsWith('http') ? e.url : 'https://www.youtube.com/watch?v=' + e.id,
+    }));
+  }
+
+  if (isUrl) {
+    const data = await runYtDlpJson([
+      '--no-playlist',
+      '--dump-single-json',
+      '--no-warnings',
+      query,
+    ]);
+    const entry = data.entries && data.entries.length ? data.entries[0] : data;
+    if (!entry || (!entry.webpage_url && !entry.id)) {
+      throw new Error('Nao achei nada para esse link.');
+    }
+    return [{
+      title: entry.title || query,
+      url: entry.webpage_url || 'https://www.youtube.com/watch?v=' + entry.id,
+    }];
+  }
+
+  // Pedido em texto: a IA interpreta, depois busca cada musica no YouTube
+  const interpreted = await interpretWithGemini(query);
+  const searches = interpreted && interpreted.length ? interpreted : [query];
+  if (interpreted) console.log('[GEMINI] Entendeu "' + query + '" como: ' + searches.join(' | '));
+
+  const tracks = [];
+  for (const search of searches) {
+    try {
+      const data = await runYtDlpJson([
+        '--no-playlist',
+        '--dump-single-json',
+        '--no-warnings',
+        'ytsearch1:' + search,
+      ]);
+      const entry = data.entries && data.entries.length ? data.entries[0] : data;
+      if (entry && (entry.webpage_url || entry.id)) {
+        tracks.push({
+          title: entry.title || search,
+          url: entry.webpage_url || 'https://www.youtube.com/watch?v=' + entry.id,
+        });
+      }
+    } catch (err) {
+      console.error('[BUSCA] Falhou para "' + search + '":', err.message);
+    }
+  }
+  if (!tracks.length) throw new Error('Nao achei nada para esse pedido.');
+  return tracks;
+}
+
+
+// --- Memoria de fila: salva o que esta tocando para voltar apos reiniciar ---
+const queueStatePath = path.join(__dirname, 'fila-salva.json');
+function saveQueueState(guildId, sincronizar) {
+  try {
+    const session = sessions.get(guildId);
+    if (!session || (!session.current && !session.queue.length)) {
+      if (fs.existsSync(queueStatePath)) fs.unlinkSync(queueStatePath);
+      return;
+    }
+    fs.writeFileSync(queueStatePath, JSON.stringify({
+      atualizadoEm: Date.now(),
+      guildId,
+      voiceChannelId: session.voiceChannelId,
+      textChannelId: session.textChannel ? session.textChannel.id : null,
+      current: session.current,
+      posicaoSegundos: session.current ? Math.floor((session.currentOffset || 0) + (session.currentStart ? (Date.now() - session.currentStart) / 1000 : 0)) : 0,
+      queue: session.queue,
+    }));
+  } catch (err) { console.error('[FILA] Nao consegui salvar:', err.message); }
+  // v69: salvar posicao a cada 5s NAO agenda sync (era o loop de publicacao)
+  if (sincronizar) agendarSyncEstado();
+}
+function clearQueueState() {
+  try { if (fs.existsSync(queueStatePath)) fs.unlinkSync(queueStatePath); } catch (_) {}
+  agendarSyncEstado();
+}
+function loadQueueState() {
+  try {
+    if (!fs.existsSync(queueStatePath)) return null;
+    const data = JSON.parse(fs.readFileSync(queueStatePath, 'utf8'));
+    if (!data.guildId || (!data.current && !(data.queue || []).length)) return null;
+    return data;
+  } catch (_) { return null; }
+}
+
+function killProcesses(session) {
+  if (session.ytdlp && !session.ytdlp.killed) session.ytdlp.kill('SIGKILL');
+  if (session.ffmpeg && !session.ffmpeg.killed) session.ffmpeg.kill('SIGKILL');
+  session.ytdlp = null;
+  session.ffmpeg = null;
+}
+
+function destroySession(guildId, keepState) {
+  const session = sessions.get(guildId);
+  if (!keepState) clearQueueState();
+  if (!session) return;
+  killProcesses(session);
+  try { session.player.stop(true); } catch (_) {}
+  try { session.connection.destroy(); } catch (_) {}
+  sessions.delete(guildId);
+}
+
+// Anti-acumulo (pedido do Pedro): cada mensagem nova do Golem no canal
+// apaga a anterior dele no mesmo canal.
+const ultimaMsgBot = new Map();
+async function enviarLimpo(channel, payload) {
+  if (!channel) return null;
+  const anterior = ultimaMsgBot.get(channel.id);
+  const nova = await channel.send(payload).catch(() => null);
+  if (nova) ultimaMsgBot.set(channel.id, nova);
+  if (anterior && (!nova || anterior.id !== nova.id)) anterior.delete().catch(() => {});
+  return nova;
+}
+
+
+// Modo automatico (pedido do Pedro): fila vazia = busca musica no hype sozinho
+const TEMAS_AUTO = [
+  'musicas mais tocadas spotify brasil 2026',
+  'top hits brasil 2026',
+  'lancamentos funk 2026',
+  'sertanejo mais tocado 2026',
+  'pop hits 2026 official audio',
+  'musicas em alta brasil agora',
+  'rock hits mais tocados',
+  'pagode mais tocado 2026',
+];
+async function buscarMusicaAutomatica(session) {
+  session.autoTocadas = session.autoTocadas || new Set();
+  for (let tentativa = 0; tentativa < 3; tentativa++) {
+    const tema = TEMAS_AUTO[Math.floor(Math.random() * TEMAS_AUTO.length)];
+    try {
+      const data = await runYtDlpJson(['--flat-playlist', '--dump-single-json', '--no-warnings', 'ytsearch20:' + tema]);
+      const entries = (data.entries || []).filter((e) => e && e.id && !session.autoTocadas.has(e.id) && (!e.duration || (e.duration > 60 && e.duration < 600)));
+      if (!entries.length) continue;
+      const e = entries[Math.floor(Math.random() * entries.length)];
+      session.autoTocadas.add(e.id);
+      if (session.autoTocadas.size > 100) session.autoTocadas.clear();
+      return { title: e.title || tema, url: e.webpage_url || 'https://www.youtube.com/watch?v=' + e.id, automatica: true };
+    } catch (err) { console.error('[AUTO] Busca falhou:', err.message); }
+  }
+  return null;
+}
+
+function playNext(guildId) {
+  const session = sessions.get(guildId);
+  if (!session || session.advancing) return;
+  session.advancing = true;
+  killProcesses(session);
+
+  const track = session.queue.shift();
+  if (session.current) session.tocadas = (session.tocadas || 0) + 1;
+  session.current = track || null;
+  saveQueueState(guildId);
+
+  if (!track && session.autoplay !== false && !session.buscandoAuto) {
+    session.buscandoAuto = true;
+    buscarMusicaAutomatica(session).then((auto) => {
+      session.buscandoAuto = false;
+      session.advancing = false;
+      if (auto && sessions.get(guildId) === session) { session.queue.push(auto); playNext(guildId); }
+      else if (session.textChannel) enviarLimpo(session.textChannel, { embeds: [embedSimples(COR.aviso, '⏹️ Fila acabou', 'Nao achei musica automatica agora. Pede uma com `tocar <musica>`.')] }).catch(() => {});
+    });
+    return;
+  }
+  if (!track) {
+    session.advancing = false;
+    if (session.textChannel) {
+      enviarLimpo(session.textChannel, { embeds: [embedSimples(COR.aviso, '⏹️ Fila acabou', 'Fico aqui no canal de voz esperando. Pede outra com `tocar <musica>` ou `cola uma playlist de <artista>`.')] }).catch(() => {});
+    }
+    // Nao sai do canal: fica esperando o proximo pedido (pedido do Pedro)
+    saveQueueState(guildId);
+    return;
+  }
+
+  session.currentOffset = track.offset || 0;
+  session.currentStart = Date.now();
+  console.log('[TOCANDO] ' + track.title + (session.currentOffset ? ' (continuando de ' + session.currentOffset + 's)' : ''));
+  if (session.textChannel) {
+    enviarLimpo(session.textChannel, { embeds: [embedMusica(track)], components: [...botoesMusica(session), menuMusica()] });
+  }
+
+  const ytdlp = spawn('yt-dlp', [
+    '-f', 'bestaudio/best',
+    '-o', '-',
+    '--no-playlist',
+    '--quiet',
+    '--no-warnings',
+    track.url,
+  ], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+
+  const ffmpeg = spawn('ffmpeg', [
+    ...(session.currentOffset > 3 ? ['-ss', String(Math.floor(session.currentOffset))] : []),
+    '-i', 'pipe:0',
+    '-analyzeduration', '0',
+    '-loglevel', 'warning',
+    '-f', 's16le',
+    '-ar', '48000',
+    '-ac', '2',
+    'pipe:1',
+  ], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+
+  session.ytdlp = ytdlp;
+  session.ffmpeg = ffmpeg;
+
+  ytdlp.stdout.pipe(ffmpeg.stdin);
+  ytdlp.stderr.on('data', (d) => console.error('[YTDLP] ' + d.toString().trim()));
+  ffmpeg.stderr.on('data', (d) => console.error('[FFMPEG] ' + d.toString().trim()));
+  ytdlp.on('error', (err) => console.error('[ERRO YTDLP]', err.message));
+  ffmpeg.on('error', (err) => console.error('[ERRO FFMPEG]', err.message));
+  ffmpeg.stdin.on('error', () => {});
+  ytdlp.stdout.on('error', () => {});
+
+  // Se o audio morrer no meio (yt-dlp/ffmpeg cair), retoma a mesma musica da posicao
+  ffmpeg.on('close', () => {
+    if (session.ffmpeg !== ffmpeg || session.current !== track || session.advancing) return;
+    const pos = Math.floor((session.currentOffset || 0) + (session.currentStart ? (Date.now() - session.currentStart) / 1000 : 0));
+    console.log('[AUDIO] Stream caiu em ' + pos + 's, retomando a mesma musica.');
+    track.retomadas = (track.retomadas || 0) + 1;
+    if (track.retomadas > 3) { console.log('[AUDIO] Retomadas demais, pulando.'); session.current = null; setTimeout(() => playNext(guildId), 500); return; }
+    track.offset = pos;
+    session.queue.unshift(track);
+    session.current = null;
+    session.ffmpeg = null;
+    setTimeout(() => playNext(guildId), 1000);
+  });
+  const resource = createAudioResource(ffmpeg.stdout, { inputType: StreamType.Raw });
+  session.advancing = false;
+  session.player.play(resource);
+}
+
+// Avisos de musica ("Tocando agora", fila acabou...) vao sempre pro
+// canal de pedir musica, nao pro chat-geral.
+function canalDeMusica(guild) {
+  const textos = [...guild.channels.cache.values()].filter((c) => c.type === 0);
+  return textos.find((c) => normTxt(c.name).includes('pedir')) ||
+         textos.find((c) => normTxt(c.name).includes('musica')) || null;
+}
+
+async function createSession(guild, voiceChannel, textChannel) {
+  const connection = joinVoiceChannel({
+    channelId: voiceChannel.id,
+    guildId: guild.id,
+    adapterCreator: guild.voiceAdapterCreator,
+    selfDeaf: true,
+  });
+  await entersState(connection, VoiceConnectionStatus.Ready, 15000);
+
+  const player = createAudioPlayer();
+  const session = {
+    connection,
+    player,
+    queue: [],
+    current: null,
+    tocadas: 0,
+    textChannel: canalDeMusica(guild) || textChannel,
+    voiceChannelId: voiceChannel.id,
+    ytdlp: null,
+    ffmpeg: null,
+    advancing: false,
+  };
+  sessions.set(guild.id, session);
+  connection.subscribe(player);
+
+  player.on(AudioPlayerStatus.Idle, () => {
+    console.log('[PLAYER] Faixa terminou, indo para a proxima.');
+    playNext(guild.id);
+  });
+  player.on('error', (err) => {
+    console.error('[ERRO PLAYER]', err.message);
+    if (session.textChannel) {
+      enviarLimpo(session.textChannel, { embeds: [embedSimples(COR.erro, '⚠️ Deu erro nessa musica', 'Pulando para a proxima da fila.')] }).catch(() => {});
+    }
+    playNext(guild.id);
+  });
+  connection.on(VoiceConnectionStatus.Disconnected, async () => {
+    try {
+      await Promise.race([
+        entersState(connection, VoiceConnectionStatus.Signalling, 5000),
+        entersState(connection, VoiceConnectionStatus.Connecting, 5000),
+      ]);
+    } catch (_) {
+      destroySession(guild.id, true);
+    }
+  });
+
+  return session;
+}
+
+async function ensureSession(message) {
+  const voiceChannel = message.member && message.member.voice && message.member.voice.channel;
+  if (!voiceChannel) return null;
+  let session = sessions.get(message.guild.id);
+  if (session) {
+    session.textChannel = canalDeMusica(message.guild) || message.channel;
+    session.voiceChannelId = voiceChannel.id;
+    return session;
+  }
+  return createSession(message.guild, voiceChannel, message.channel);
+}
+
+// Ao ligar, volta a tocar o que estava tocando antes de reiniciar
+async function restoreQueue() {
+  const saved = loadQueueState();
+  if (!saved) return false;
+  try {
+    const guild = client.guilds.cache.get(saved.guildId);
+    if (!guild) return false;
+    const voiceChannel = guild.channels.cache.get(saved.voiceChannelId);
+    if (!voiceChannel) return false;
+    const humans = voiceChannel.members ? voiceChannel.members.filter((m) => !m.user.bot).size : 0;
+    if (!humans) {
+      console.log('[FILA] Tem fila salva, mas o canal de voz esta vazio. Esperando alguem pedir continuar.');
+      return false;
+    }
+    const textChannel = saved.textChannelId ? guild.channels.cache.get(saved.textChannelId) : null;
+    const session = await createSession(guild, voiceChannel, textChannel);
+    if (saved.current && saved.posicaoSegundos) saved.current.offset = saved.posicaoSegundos;
+    session.queue = [...(saved.current ? [saved.current] : []), ...(saved.queue || [])];
+    console.log('[FILA] Restaurando ' + session.queue.length + ' musica(s) da sessao anterior.');
+    playNext(guild.id);
+    return true;
+  } catch (err) {
+    console.error('[FILA] Nao consegui restaurar:', err.message);
+    return false;
+  }
+}
+
+// --- Promocoes de jogos (Steam BR + Epic gratis + outras lojas via CheapShark) ---
+function brl(cents) {
+  return 'R$ ' + (cents / 100).toFixed(2).replace('.', ',');
+}
+
+async function fetchJson(url, headers) {
+  const resp = await fetch(url, { headers: headers || {} });
+  if (!resp.ok) throw new Error('HTTP ' + resp.status);
+  return resp.json();
+}
+
+async function steamDeals() {
+  const data = await fetchJson(
+    'https://store.steampowered.com/api/featuredcategories?cc=BR&l=portuguese',
+    { 'User-Agent': 'Mozilla/5.0' }
+  );
+  const items = (data.specials && data.specials.items) || [];
+  const seenIds = new Set();
+  return items
+    .filter((i) => {
+      if (!i.discounted || i.discount_percent <= 0 || seenIds.has(i.id)) return false;
+      seenIds.add(i.id);
+      return true;
+    })
+    .sort((a, b) => b.discount_percent - a.discount_percent)
+    .slice(0, 10)
+    .map((i) =>
+      '- **' + i.name + '** — ' + i.discount_percent + '% OFF: ~~' + brl(i.original_price) +
+      '~~ por **' + brl(i.final_price) + '**\n  https://store.steampowered.com/app/' + i.id
+    );
+}
+
+async function epicFree() {
+  const data = await fetchJson(
+    'https://store-site-backend-static.ak.epicgames.com/freeGamesPromotions?locale=pt-BR&country=BR&allowCountries=BR'
+  );
+  const elements = data?.data?.Catalog?.searchStore?.elements || [];
+  const now = new Date();
+  const lines = [];
+  for (const el of elements) {
+    const offers = el.promotions?.promotionalOffers?.[0]?.promotionalOffers || [];
+    const active = offers.some((o) =>
+      new Date(o.startDate) <= now && now <= new Date(o.endDate) &&
+      o.discountSetting && o.discountSetting.discountPercentage === 0
+    );
+    if (!active) continue;
+    const slug = el.productSlug || el.urlSlug;
+    lines.push('- **' + el.title + '** — GRATIS pra resgatar e ficar pra sempre' +
+      (slug ? '\n  https://store.epicgames.com/pt-BR/p/' + slug.replace(/\/home$/, '') : ''));
+  }
+  return lines.slice(0, 5);
+}
+
+async function otherStoresDeals() {
+  // CheapShark agrega GOG, Humble, Fanatical etc. Precos em dolar.
+  const deals = await fetchJson(
+    'https://www.cheapshark.com/api/1.0/deals?storeID=7,11,15,25&pageSize=30&sortBy=Savings&onSale=1',
+    { 'User-Agent': 'GolemDiscordBot/1.0 (bot pessoal de promocoes)' }
+  );
+  if (!Array.isArray(deals)) throw new Error('resposta inesperada');
+  const seen = new Set();
+  const lines = [];
+  for (const d of deals) {
+    if (seen.has(d.title)) continue;
+    seen.add(d.title);
+    lines.push('- **' + d.title + '** — ' + Math.round(Number(d.savings)) + '% OFF: US$ ' +
+      d.salePrice + ' (era US$ ' + d.normalPrice + ')\n  https://www.cheapshark.com/redirect?dealID=' + d.dealID);
+    if (lines.length >= 5) break;
+  }
+  return lines;
+}
+
+async function buildPromoMessage() {
+  const parts = ['# 🎮 Promocoes de jogos de hoje'];
+  try {
+    const steam = await steamDeals();
+    if (steam.length) parts.push('## Steam Brasil (preco em real)\n' + steam.join('\n'));
+  } catch (err) { console.error('[PROMO] Steam falhou:', err.message); }
+  try {
+    const epic = await epicFree();
+    if (epic.length) parts.push('## Epic Games — gratis da semana\n' + epic.join('\n'));
+  } catch (err) { console.error('[PROMO] Epic falhou:', err.message); }
+  try {
+    const other = await otherStoresDeals();
+    if (other.length) parts.push('## Outras lojas (GOG, Humble, Fanatical — preco em dolar)\n' + other.join('\n'));
+  } catch (err) { console.error('[PROMO] CheapShark falhou:', err.message); }
+  if (parts.length === 1) return null;
+  parts.push('_Precos conferidos na hora da postagem. Confere na loja antes de comprar._');
+  return parts.join('\n\n');
+}
+
+async function postPromosToChannel(channel) {
+  const text = await buildPromoMessage();
+  if (!text) return false;
+  // Discord limita 2000 caracteres por mensagem: quebra em pedacos
+  let rest = text;
+  let primeiro = true;
+  while (rest.length > 3500) {
+    let cut = rest.lastIndexOf('\n', 3500);
+    if (cut < 500) cut = 3500;
+    await channel.send({ embeds: [embedSimples(COR.promo, primeiro ? '🎮 Promocoes de jogos de hoje' : '🎮 Promocoes (continuacao)', rest.slice(0, cut))] });
+    primeiro = false;
+    rest = rest.slice(cut).trimStart();
+  }
+  if (rest) await channel.send({ embeds: [embedSimples(COR.promo, primeiro ? '🎮 Promocoes de jogos de hoje' : '🎮 Promocoes (continuacao)', rest)] });
+  return true;
+}
+
+// Posta sozinho todo dia as 10h no canal que tiver "promo" no nome
+const PROMO_HOUR = 10;
+const promoStatePath = path.join(__dirname, 'promocoes-ultimo.txt');
+async function dailyPromoCheck() {
+  if (!instanciaAtiva) return;
+  try {
+    const now = new Date();
+    if (now.getHours() < PROMO_HOUR) return;
+    const today = now.toISOString().slice(0, 10);
+    let last = '';
+    if (fs.existsSync(promoStatePath)) last = fs.readFileSync(promoStatePath, 'utf8').trim();
+    if (last === today) return;
+    let posted = false;
+    for (const guild of client.guilds.cache.values()) {
+      const channel = guild.channels.cache.find((c) =>
+        c.isTextBased && c.isTextBased() && /promo/i.test(c.name));
+      if (channel) {
+        if (await postPromosToChannel(channel)) posted = true;
+      }
+    }
+    if (posted) {
+      fs.writeFileSync(promoStatePath, today);
+      agendarSyncEstado();
+      console.log('[PROMO] Promocoes do dia postadas.');
+    }
+  } catch (err) {
+    console.error('[PROMO] Erro na postagem diaria:', err.message);
+  }
+}
+
+client.once('ready', async () => {
+  console.log('[OK] Bot online como ' + client.user.tag + ' | v' + VERSAO_ATUAL + ' | PC: ' + NOME_PC);
+  await iniciarRevezamento();
+  verificarAtualizacao(false);
+  setInterval(() => verificarAtualizacao(false), 30 * 60 * 1000); // v71: atualizacao obrigatoria, confere a cada 30min
+  if (!instanciaAtiva) {
+    console.log('[REVEZAMENTO] Outro PC ta no comando. Fico de reserva, sem processar comandos.');
+    return; // reserva: nao limpa canal, nao restaura fila, nao posta promo
+  }
+  console.log('[INFO] Comandos (com ou sem !): tocar <link, playlist ou nome> | pular | parar | fila | pausar | continuar | promocoes');
+  // Limpa mensagens velhas do Golem no canal de musica (sobra de reinicio)
+  (async () => {
+    for (const guild of client.guilds.cache.values()) {
+      const canal = canalDeMusica(guild);
+      if (!canal) continue;
+      try {
+        const msgs = await canal.messages.fetch({ limit: 100 });
+        const minhas = msgs.filter((m) => m.author.id === client.user.id);
+        for (const m of minhas.values()) await m.delete().catch(() => {});
+        if (minhas.size) console.log('[LIMPEZA] Apaguei ' + minhas.size + ' mensagem(ns) velha(s) no #' + canal.name);
+      } catch (e) { console.error('[LIMPEZA]', e.message); }
+    }
+    restoreQueue();
+  })();
+  // Salva a posicao da musica a cada 5s pra continuar de onde parou
+  setInterval(() => { for (const gid of sessions.keys()) saveQueueState(gid); }, 5000);
+  dailyPromoCheck();
+  setInterval(dailyPromoCheck, 60 * 1000);
+  // Comandos slash (/) igual bot grande, sem tirar os comandos escritos
+  const slash = [
+    { name: 'tocar', description: 'Tocar uma musica', options: [{ name: 'musica', description: 'Nome, link ou playlist', type: 3, required: true }] },
+    { name: 'fila', description: 'Ver a fila de musicas' },
+    { name: 'pular', description: 'Pular a musica atual' },
+    { name: 'pausar', description: 'Pausar a musica' },
+    { name: 'continuar', description: 'Continuar a musica' },
+    { name: 'parar', description: 'Parar a musica' },
+    { name: 'ranking', description: 'Ranking de nivel do servidor' },
+    { name: 'regras', description: 'Ver as regras do servidor' },
+    { name: 'promocoes', description: 'Promocoes de jogos de hoje' },
+    { name: 'meme', description: 'Postar um meme no canal de memes' },
+    { name: 'reiniciar', description: 'Reiniciar o Golem (so chefes)' },
+    { name: 'ajuda', description: 'Ajuda do Golem' },
+    { name: 'versao', description: 'Versao atual do Golem' },
+    { name: 'atualizar', description: 'Conferir atualizacao do Golem (so chefes)' },
+  ];
+  for (const guild of client.guilds.cache.values()) {
+    guild.commands.set(slash).then(() => console.log('[SLASH] Comandos / registrados em ' + guild.name)).catch((e) => console.error('[SLASH]', e.message));
+  }
+});
+
+
+
+// --- Conversa com o pessoal (Groq, camada gratuita) ---
+const GROQ_MODELS = ['openai/gpt-oss-120b', 'openai/gpt-oss-20b'];
+const chatHistory = new Map(); // channelId -> [{role, content}]
+const GOLEM_PERSONA =
+  'Voce e o Golem, o bot do servidor de Discord do Pedro. Voce toca musica, posta promocoes de jogos e conversa com o pessoal. ' +
+  'Personalidade: inteligente, sarcastico, bem-humorado e direto, com girias brasileiras naturais e zoeira amigavel. ' +
+  'Responda em portugues brasileiro, curto e natural, como numa conversa de Discord — nada de textao nem tom de assistente generico. ' +
+  'Nao invente informacao: se nao souber, diga que nao sabe. ' +
+  'Se pedirem pra COLAR/BOTAR/QUERER uma playlist de algum artista ou estilo, isso e pedido de musica: responda que ja esta procurando e colando (o sistema faz sozinho), NUNCA mande usar o comando fila nesse caso. O comando fila e so pra VER a lista. Tirar musica da fila e so falar tira a numero X. ' +
+  'Voce conhece as 12 regras do servidor: 1 respeito (zoeira sim, ofensa nao); 2 sem spam/autopromocao; 3 cada coisa no seu canal; 4 sem +18/gore/ilegal; 5 nao floodar o bot, so Pedrao_PH e Golem_Sinistro mandam em voce; 6 call sem gritaria/soundboard; 7 sem spoiler sem aviso; 8 nada de pedir cargo; 9 respeitar a fila da musica; 10 sem briga de torcida/politica/religiao; 11 sem dados pessoais; 12 administracao (Pedrao_PH e Golem_Sinistro) tem a palavra final. ' +
+  'Se alguem quebrar regra na conversa, avise citando o numero da regra — EXCETO Pedrao_PH e Golem_Sinistro: eles sao os chefes, estao acima das regras e voce NUNCA repreende, adverte ou cita regra pra eles, nem por palavrão. Castigos automaticos: 1a vez advertencia, 2a silencio de 10 minutos, 3a silencio de 1 hora, 4a expulsao. Spam, convite de outro servidor, marcar everyone e dado pessoal voce apaga e pune sozinho. ' +
+  'Hierarquia de obediencia: obediencia completa SOMENTE a Pedrao_PH e a Golem_Sinistro. Para qualquer outra pessoa, voce so obedece pedidos de musica e pesquisa/perguntas; recuse pedidos de administracao, moderacao, apagar mensagens ou qualquer outra ordem. ' +
+  'Voce TAMBEM administra o servidor quando Pedrao_PH ou Golem_Sinistro pede (criar/apagar canal e cargo, expulsar, banir, silenciar, mover de canal de voz, mandar aviso em canal) — nunca diga que nao consegue mexer no servidor. ' +
+  'Voce TAMBEM apaga mensagens quando Pedrao_PH ou Golem_Sinistro pede (ex.: apaga suas mensagens, apaga minhas mensagens, apaga todas as mensagens, limpa o chat) — inclusive TODAS as mensagens do canal, sem limite de 10. Nunca diga que nao consegue apagar ou que nao tem essa funcao.';
+
+async function groqChat(channelId, userName, text) {
+  if (!GROQ_API_KEY) return null;
+  const history = chatHistory.get(channelId) || [];
+  const messages = [
+    { role: 'system', content: GOLEM_PERSONA },
+    ...history,
+    { role: 'user', content: userName + ': ' + text },
+  ];
+  for (const model of GROQ_MODELS) {
+    try {
+      const resp = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + GROQ_API_KEY },
+        body: JSON.stringify({ model, messages, max_tokens: 500, temperature: 0.8 }),
+      });
+      if (!resp.ok) {
+        console.error('[GROQ] ' + model + ' respondeu ' + resp.status);
+        continue;
+      }
+      const data = await resp.json();
+      const reply = data.choices?.[0]?.message?.content?.trim();
+      if (!reply) continue;
+      history.push({ role: 'user', content: userName + ': ' + text });
+      history.push({ role: 'assistant', content: reply });
+      chatHistory.set(channelId, history.slice(-20));
+      return reply;
+    } catch (err) {
+      console.error('[GROQ] Falha com ' + model + ':', err.message);
+    }
+  }
+  return null;
+}
+
+// --- Comandos flexiveis: aceita toca/coloca/bota e erro de digitacao ---
+function normalizeWord(w) {
+  return w.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9]/g, '');
+}
+const COMMAND_ALIASES = {
+  tocar: ['tocar', 'toca', 'toque', 'play', 'bota', 'botar', 'coloca', 'colocar', 'poe', 'solta', 'soltar'],
+  pular: ['pular', 'pula', 'proxima', 'proximo', 'skip'],
+  parar: ['parar', 'pare', 'stop', 'sair', 'sai', 'desliga', 'desligar'],
+  pausar: ['pausar', 'pausa', 'pause'],
+  continuar: ['continuar', 'continua', 'resume', 'volta', 'voltar'],
+  fila: ['fila', 'lista', 'queue'],
+  promocoes: ['promocoes', 'promocao', 'descontos', 'desconto', 'promo', 'ofertas', 'oferta'],
+  entrar: ['entrar', 'entra', 'vem', 'chega', 'join'],
+  regras: ['regras', 'regra', 'rules'],
+  embelezar: ['embelezar', 'embelezar-servidor', 'decorar'],
+  versao: ['versao', 'version'],
+  atualizar: ['atualizar', 'update'],
+  reiniciar: ['reiniciar', 'restart'],
+  ranking: ['ranking', 'rank', 'top', 'nivel'],
+  meme: ['meme'],
+  automatico: ['automatico', 'autoplay'],
+};
+function levenshtein(a, b) {
+  const dp = Array.from({ length: a.length + 1 }, (_, i) => [i]);
+  for (let j = 1; j <= b.length; j++) dp[0][j] = j;
+  for (let i = 1; i <= a.length; i++) {
+    for (let j = 1; j <= b.length; j++) {
+      dp[i][j] = Math.min(
+        dp[i - 1][j] + 1,
+        dp[i][j - 1] + 1,
+        dp[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1)
+      );
+    }
+  }
+  return dp[a.length][b.length];
+}
+function matchCommand(firstWord) {
+  const w = normalizeWord(firstWord);
+  if (!w) return null;
+  for (const [cmd, aliases] of Object.entries(COMMAND_ALIASES)) {
+    if (aliases.includes(w)) return cmd;
+  }
+  // Erro de digitacao: aceita se estiver pertinho de algum comando
+  let best = null;
+  let bestDist = 99;
+  for (const [cmd, aliases] of Object.entries(COMMAND_ALIASES)) {
+    for (const alias of aliases) {
+      const d = levenshtein(w, alias);
+      if (d < bestDist) { bestDist = d; best = cmd; }
+    }
+  }
+  const limit = w.length <= 4 ? 1 : 2;
+  return bestDist <= limit ? best : null;
+}
+
+// Conversa continua: depois que o Golem responde alguem, as proximas
+// mensagens dessa pessoa no mesmo canal contam como continuacao por
+// 5 minutos, sem precisar repetir "golem" toda vez.
+const conversaAtiva = new Map(); // channelId -> { userId, until }
+
+
+// --- Administracao do servidor por linguagem natural ---
+// "golem cria um canal de texto chamado avisos", "expulsa o fulano",
+// "da o cargo X pro ciclano", "silencia ele por 10 minutos"...
+// A IA (Groq) traduz o pedido pra uma acao estruturada e o bot executa.
+// So quem tem Administrador (ou e o dono) pode mandar mexer no servidor.
+function normTxt(s) {
+  return (s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9 ]/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+// Obediencia completa: somente Pedrao_PH e Golem_Sinistro.
+// O resto do pessoal so pode pedir musica e pesquisa/perguntas.
+const CHEFES = new Set(['pedrao ph', 'golem sinistro']);
+function ehChefe(message) {
+  if (message.guild && message.guild.ownerId === message.author.id) return true;
+  const nomes = [
+    message.author && message.author.username,
+    message.author && message.author.globalName,
+    message.member && message.member.displayName,
+  ];
+  return nomes.some((nome) => CHEFES.has(normTxt(nome || '')));
+}
+function findChannel(guild, nome, tipo) {
+  if (!nome) return null;
+  const alvo = normTxt(nome);
+  const canais = [...guild.channels.cache.values()].filter((c) => !tipo || c.type === tipo);
+  return canais.find((c) => normTxt(c.name) === alvo) ||
+         canais.find((c) => normTxt(c.name).includes(alvo) || alvo.includes(normTxt(c.name))) || null;
+}
+function findRole(guild, nome) {
+  if (!nome) return null;
+  const alvo = normTxt(nome);
+  const cargos = [...guild.roles.cache.values()];
+  return cargos.find((r) => normTxt(r.name) === alvo) ||
+         cargos.find((r) => normTxt(r.name).includes(alvo) || alvo.includes(normTxt(r.name))) || null;
+}
+async function findMember(message, nome) {
+  const mencionado = message.mentions.members && message.mentions.members.first();
+  if (mencionado && mencionado.id !== client.user.id) return mencionado;
+  if (!nome) return null;
+  try {
+    const achados = await message.guild.members.fetch({ query: nome.replace(/^@/, ''), limit: 5 });
+    return achados.first() || null;
+  } catch (e) { return null; }
+}
+async function parseAdminAction(message, texto) {
+  if (!GROQ_API_KEY) return null;
+  const canais = [...message.guild.channels.cache.values()].map((c) => c.name).slice(0, 60).join(', ');
+  const cargos = [...message.guild.roles.cache.values()].map((r) => r.name).slice(0, 40).join(', ');
+  const prompt =
+    'Voce traduz pedidos de administracao de um servidor Discord pra JSON. ' +
+    'Responda SOMENTE um objeto JSON, sem texto fora dele. ' +
+    'Formato: {"acao":"...","canal":"nome ou null","novoNome":"ou null","tipo":"texto|voz|null","cargo":"ou null","membro":"nome ou null","minutos":numero ou null,"mensagem":"ou null","topico":"ou null","segundos":numero ou null} ' +
+    'Acoes possiveis: criar_canal, apagar_canal, renomear_canal, criar_cargo, apagar_cargo, dar_cargo, tirar_cargo, expulsar, banir, desbanir, silenciar, dessilenciar, mover_voz, desconectar_voz, enviar_mensagem, mudar_topico, modo_lento, apelido, nenhuma. ' +
+    'Se o pedido nao for administracao do servidor, acao = "nenhuma". ' +
+    'Canais existentes: ' + canais + '. Cargos existentes: ' + cargos + '. ' +
+    'Canal onde o pedido foi feito: ' + message.channel.name + '.';
+  for (const model of GROQ_MODELS) {
+    try {
+      const resp = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + GROQ_API_KEY },
+        body: JSON.stringify({
+          model, temperature: 0,
+          messages: [{ role: 'system', content: prompt }, { role: 'user', content: texto }],
+        }),
+      });
+      if (!resp.ok) continue;
+      const data = await resp.json();
+      const raw = data.choices?.[0]?.message?.content || '';
+      const match = raw.match(/\{[\s\S]*\}/);
+      if (match) return JSON.parse(match[0]);
+    } catch (e) { /* tenta proximo modelo */ }
+  }
+  return null;
+}
+async function executeAdminAction(message, a) {
+  const guild = message.guild;
+  const { ChannelType } = require('discord.js');
+  switch (a.acao) {
+    case 'criar_canal': {
+      const tipo = a.tipo === 'voz' ? ChannelType.GuildVoice : ChannelType.GuildText;
+      const ch = await guild.channels.create({ name: a.canal || a.novoNome || 'novo-canal', type: tipo });
+      return 'Canal criado: **' + ch.name + '**';
+    }
+    case 'apagar_canal': {
+      const ch = findChannel(guild, a.canal);
+      if (!ch) return 'Nao achei esse canal.';
+      const nome = ch.name;
+      await ch.delete();
+      return 'Canal **' + nome + '** apagado.';
+    }
+    case 'renomear_canal': {
+      const ch = findChannel(guild, a.canal) || message.channel;
+      await ch.setName(a.novoNome);
+      return 'Canal renomeado pra **' + a.novoNome + '**';
+    }
+    case 'criar_cargo': {
+      const r = await guild.roles.create({ name: a.cargo || a.novoNome || 'novo-cargo' });
+      return 'Cargo criado: **' + r.name + '**';
+    }
+    case 'apagar_cargo': {
+      const r = findRole(guild, a.cargo);
+      if (!r) return 'Nao achei esse cargo.';
+      const nome = r.name;
+      await r.delete();
+      return 'Cargo **' + nome + '** apagado.';
+    }
+    case 'dar_cargo': case 'tirar_cargo': {
+      const r = findRole(guild, a.cargo);
+      const m = await findMember(message, a.membro);
+      if (!r) return 'Nao achei esse cargo.';
+      if (!m) return 'Nao achei esse membro.';
+      if (a.acao === 'dar_cargo') { await m.roles.add(r); return 'Cargo **' + r.name + '** dado pra **' + m.user.username + '**'; }
+      await m.roles.remove(r);
+      return 'Cargo **' + r.name + '** tirado de **' + m.user.username + '**';
+    }
+    case 'expulsar': case 'banir': case 'silenciar': case 'dessilenciar':
+    case 'mover_voz': case 'desconectar_voz': case 'apelido': {
+      const m = await findMember(message, a.membro);
+      if (!m) return 'Nao achei esse membro.';
+      if (a.acao === 'expulsar') { await m.kick(); return '**' + m.user.username + '** expulso.'; }
+      if (a.acao === 'banir') { await m.ban(); return '**' + m.user.username + '** banido.'; }
+      if (a.acao === 'silenciar') {
+        const min = a.minutos || 10;
+        await m.timeout(min * 60 * 1000);
+        return '**' + m.user.username + '** silenciado por ' + min + ' minuto(s).';
+      }
+      if (a.acao === 'dessilenciar') { await m.timeout(null); return '**' + m.user.username + '** dessilenciado.'; }
+      if (a.acao === 'desconectar_voz') { await m.voice.disconnect(); return '**' + m.user.username + '** desconectado da voz.'; }
+      if (a.acao === 'mover_voz') {
+        const ch = findChannel(guild, a.canal, ChannelType.GuildVoice);
+        if (!ch) return 'Nao achei esse canal de voz.';
+        await m.voice.setChannel(ch);
+        return '**' + m.user.username + '** movido pra **' + ch.name + '**';
+      }
+      await m.setNickname(a.novoNome || null);
+      return 'Apelido de **' + m.user.username + '** atualizado.';
+    }
+    case 'desbanir': {
+      const bans = await guild.bans.fetch();
+      const alvo = normTxt(a.membro || '');
+      const ban = [...bans.values()].find((b) => normTxt(b.user.username).includes(alvo));
+      if (!ban) return 'Nao achei esse banimento.';
+      await guild.members.unban(ban.user.id);
+      return '**' + ban.user.username + '** desbanido.';
+    }
+    case 'enviar_mensagem': {
+      const ch = findChannel(guild, a.canal, ChannelType.GuildText) || message.channel;
+      await ch.send(a.mensagem || '');
+      return 'Mensagem enviada em **' + ch.name + '**';
+    }
+    case 'mudar_topico': {
+      const ch = findChannel(guild, a.canal, ChannelType.GuildText) || message.channel;
+      await ch.setTopic(a.topico || '');
+      return 'Topico de **' + ch.name + '** atualizado.';
+    }
+    case 'modo_lento': {
+      const ch = findChannel(guild, a.canal, ChannelType.GuildText) || message.channel;
+      await ch.setRateLimitPerUser(a.segundos || 0);
+      return 'Modo lento de **' + ch.name + '**: ' + (a.segundos || 0) + 's';
+    }
+    default:
+      return null;
+  }
+}
+const ADMIN_KEYWORDS = /(canal|cargo|expuls|banir|bane|desban|silenc|timeout|castigo|renome|topico|modo lento|apelido|desconect|mover|move o|move a|cria(r)? (um |uma )?(canal|cargo)|apag\w* (o |a )?(canal|cargo)|manda(r)? (uma )?(mensagem|aviso)|da(r)? o cargo|tira(r)? o cargo)/;
+
+
+
+// --- Regras do servidor + fiscalizacao (AutoMod do Golem) ---
+const REGRAS_SERVIDOR = [
+  '1. Respeito acima de tudo: zoeira e bem-vinda, ofensa de verdade nao. Brincou, aguentou a volta.',
+  '2. Nada de spam nem autopromocao: divulgar canal, servidor ou link sem autorizacao e ban na certa.',
+  '3. Cada coisa no seu canal: musica no #pedir-musica, conversa no chat-geral, corte de live no canal de cortes.',
+  '4. Sem conteudo +18, gore ou ilegal.',
+  '5. Nao floodar o bot: o Golem toca musica e pesquisa pra todo mundo; so Pedrao_PH e Golem_Sinistro mandam nele.',
+  '6. Call e pra conversar: sem gritaria, soundboard estourando ouvido ou entrar so pra atrapalhar a live.',
+  '7. Sem spoiler sem aviso: avisa antes ou usa marcacao de spoiler.',
+  '8. Nada de pedir cargo: cargo se conquista ajudando o servidor.',
+  '9. Respeita a fila da musica: pediu, espera sua vez; nada de floodar pedido ou pular musica dos outros.',
+  '10. Sem briga de torcida, politica ou religiao no chat.',
+  '11. Nao compartilhar dados pessoais, nem seus nem dos outros.',
+  '12. A administracao tem a palavra final: Pedrao_PH e Golem_Sinistro decidem.',
+];
+const infracoes = new Map(); // userId -> numero de advertencias
+const ritmoMensagens = new Map(); // userId -> [timestamps]
+async function aplicarAdvertencia(message, regra, motivo) {
+  const total = (infracoes.get(message.author.id) || 0) + 1;
+  infracoes.set(message.author.id, total);
+  let castigo = 'advertencia ' + total + '/3';
+  try {
+    if (total === 2) { await message.member.timeout(10 * 60 * 1000, motivo); castigo = 'silenciado por 10 minutos'; }
+    else if (total === 3) { await message.member.timeout(60 * 60 * 1000, motivo); castigo = 'silenciado por 1 hora'; }
+    else if (total >= 4) { await message.member.kick(motivo); castigo = 'expulso do servidor'; }
+  } catch (e) { /* sem permissao/hierarquia: fica so o aviso */ }
+  const aviso = await message.channel.send({
+    content: '<@' + message.author.id + '>',
+    embeds: [embedSimples(COR.erro, '🚫 Regra ' + regra + ' do servidor', motivo + '.\n**Castigo:** ' + castigo + '.')],
+  }).catch(() => null);
+  if (aviso) setTimeout(() => aviso.delete().catch(() => {}), 15000);
+  console.log('[AUTOMOD] ' + message.author.username + ' regra ' + regra + ' -> ' + castigo);
+}
+
+// --- Embelezar: um emoji discreto por canal, sem exagerar ---
+const EMOJIS_CANAIS = [
+  [/chat-general|chat-geral/, '💬'],
+  [/conteudo|jogos-que-querem/, '🎮'],
+  [/palavrao/, '🤬'],
+  [/pedir-musica/, '🎵'],
+  [/dwonload|download/, '⬇️'],
+  [/corte/, '✂️'],
+  [/palworld/, '🐾'],
+  [/pra-live/, '🔴'],
+  [/conversar/, '🗣️'],
+  [/so-para-adm|só para adm/, '🛡️'],
+  [/^musica$|^musicas$/, '🎧'],
+  [/^general$/, '🌐'],
+  [/^jogos/, '🕹️'],
+];
+async function embelezarCanais(message) {
+  let mudados = [];
+  for (const canal of message.guild.channels.cache.values()) {
+    const nomeNorm = normTxt(canal.name);
+    if (/^[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}]/u.test(canal.name)) continue; // ja tem emoji
+    const achado = EMOJIS_CANAIS.find(([re]) => re.test(nomeNorm) || re.test(canal.name.toLowerCase()));
+    if (!achado) continue;
+    try {
+      await canal.setName(achado[1] + '・' + canal.name);
+      mudados.push(achado[1] + ' ' + canal.name);
+    } catch (e) { console.error('[EMBELEZAR]', canal.name, e.message); }
+  }
+  return mudados;
+}
+
+// --- Organizacao profissional do servidor (pedido do Pedro) ---
+async function organizarServidor(message) {
+  const guild = message.guild;
+  const feito = [];
+  const estrutura = [
+    ['📢・INFORMAÇÕES', [
+      [/notifica/, '🔴 Aviso quando o Golem_Sinistro entrar ao vivo. Ativa o sino pra nao perder!'],
+      [/promo/, '🎮 Promocoes e jogos gratis todo dia as 10h.'],
+      [/regras|boas-vindas/, '📜 Leia as regras e se apresente. Zoeira sim, ofensa nao.'],
+    ]],
+    ['💬・COMUNIDADE', [
+      [/chat-general|chat-geral/, '💬 Conversa livre da galera. Cada assunto no seu canal, o resto e aqui.'],
+      [/conteudo|jogos-que/, '🎮 Sugira jogos e conteudos que voce quer ver na live.'],
+      [/palavrao/, '🤬 Area liberada pra desabafar. Sem ofender ninguem de verdade.'],
+    ]],
+    ['🎵・MÚSICA', [
+      [/pedir-musica/, '🎵 Peca musica: tocar <nome> ou cola uma playlist de <artista>. So quem pediu pula/pausa.'],
+      [/^musica/, null],
+    ]],
+    ['🎮・JOGOS', [
+      [/palworld/, '🐾 Tudo de Palworld: prints, dicas e seus Pals.'],
+      [/download|dwonload/, '⬇️ Links de download ficam aqui. Confira a fonte antes de baixar.'],
+    ]],
+    ['✂️・CORTES', [
+      [/corte/, '✂️ Melhores momentos das lives do Golem_Sinistro.'],
+    ]],
+    ['🔊・VOZ', [
+      [/pra-live|conversar|general|jogos$|musicas/, null],
+    ]],
+    ['🔒・EQUIPE', [
+      [/so-para-adm|so para adm/, '🔒 Canal da administracao: logs e assuntos internos.'],
+    ]],
+  ];
+  // Canal de regras/boas-vindas se nao existir
+  let boasVindas = [...guild.channels.cache.values()].find((c) => c.type === 0 && /regras|boas-vindas/.test(normTxt(c.name)));
+  if (!boasVindas) {
+    boasVindas = await guild.channels.create({ name: '📜・regras-e-boas-vindas', type: 0 }).catch(() => null);
+    if (boasVindas) feito.push('Criei o canal de regras e boas-vindas');
+  }
+  const criar = [
+    ['📢・INFORMAÇÕES', '📣・anuncios', '📣 Avisos oficiais do servidor e das lives.'],
+    ['💬・COMUNIDADE', '👋・apresente-se', '👋 Chegou agora? Se apresenta pra galera!'],
+    ['💬・COMUNIDADE', '😂・memes-e-clips', '😂 Memes e clips engracados. Sem +18.'],
+    ['💬・COMUNIDADE', '💡・sugestoes', '💡 Ideias pro servidor e pras lives. As melhores a gente faz.'],
+    ['🆘・SUPORTE', '🆘・suporte', '🆘 Precisa de ajuda? Descreve o problema aqui que a equipe responde.'],
+    ['🆘・SUPORTE', '❓・duvidas', '❓ Duvidas sobre o servidor, o bot e as lives.'],
+    ['🎵・MÚSICA', '🤖・comandos-do-golem', '🤖 Teste comandos do Golem aqui sem poluir os outros canais.'],
+  ];
+  for (const [catNome, nome, topico] of criar) {
+    if (![...guild.channels.cache.values()].some((c) => c.type === 0 && normTxt(c.name) === normTxt(nome))) {
+      let cat = [...guild.channels.cache.values()].find((c) => c.type === 4 && normTxt(c.name) === normTxt(catNome));
+      if (!cat) cat = await guild.channels.create({ name: catNome, type: 4 }).catch(() => null);
+      const novo = await guild.channels.create({ name: nome, type: 0, topic: topico, parent: cat ? cat.id : undefined }).catch(() => null);
+      if (novo) feito.push('Canal ' + nome);
+    }
+  }
+  for (let i = 0; i < estrutura.length; i++) {
+    const [nomeCat, canais] = estrutura[i];
+    let cat = [...guild.channels.cache.values()].find((c) => c.type === 4 && normTxt(c.name) === normTxt(nomeCat));
+    if (!cat) {
+      cat = await guild.channels.create({ name: nomeCat, type: 4, position: i }).catch(() => null);
+      if (cat) feito.push('Categoria ' + nomeCat);
+    }
+    if (!cat) continue;
+    for (const [re, topico] of canais) {
+      const canal = [...guild.channels.cache.values()].find((c) => c.type !== 4 && re.test(normTxt(c.name)));
+      if (!canal) continue;
+      try {
+        if (/dwonload/.test(normTxt(canal.name))) { await canal.setName(canal.name.replace(/dwonload/i, 'download')); feito.push('Corrigi dwonload -> download'); }
+        if (canal.parentId !== cat.id) await canal.setParent(cat.id, { lockPermissions: false });
+        if (topico && canal.type === 0 && canal.topic !== topico) await canal.setTopic(topico);
+      } catch (e) { console.error('[ORGANIZAR]', canal.name, e.message); }
+    }
+  }
+  // Embed fixo de boas-vindas/regras
+  if (boasVindas) {
+    try {
+      const msgs = await boasVindas.messages.fetch({ limit: 5 });
+      if (!msgs.some((m) => m.author.id === guild.client.user.id)) {
+        const msg = await boasVindas.send({ embeds: [embedSimples(COR.regras, '👋 Bem-vindo(a) ao Servidor de Live!',
+          'Servidor oficial das lives do **Golem_Sinistro** 🎮\n\n' +
+          '📜 **Regras**\n' + REGRAS_SERVIDOR.join('\n') + '\n\n' +
+          '🎵 Peca musica no canal de musica • 🔴 Ative o sino no canal de notificacao pra saber quando a live comecar\n' +
+          '✂️ Cortes das lives no canal de cortes • 🎮 Promocoes todo dia as 10h')] });
+        await msg.pin().catch(() => {});
+        feito.push('Postei e fixei as boas-vindas com as regras');
+      }
+    } catch (e) { console.error('[ORGANIZAR] boas-vindas', e.message); }
+  }
+  // Cargos coloridos com hierarquia
+  const cargos = [
+    ['👑 Chefe', 0xf1c40f], ['🛡️ Moderação', 0x3498db], ['🎧 DJ da Fila', 0x9b59b6], ['🌱 Novato', 0x2ecc71],
+  ];
+  for (const [nome, cor] of cargos) {
+    if (!guild.roles.cache.some((r) => normTxt(r.name) === normTxt(nome))) {
+      const cargo = await guild.roles.create({ name: nome, color: cor, hoist: true }).catch(() => null);
+      if (cargo) feito.push('Cargo ' + nome);
+    }
+  }
+  return feito;
+}
+
+// Retorna true se a mensagem quebrou regra e ja foi tratada.
+async function fiscalizar(message) {
+  if (ehChefe(message)) return false;
+  const texto = message.content || '';
+  const norm = normTxt(texto);
+  let regra = null;
+  let motivo = null;
+  // Regra 2: convite de outro servidor / autopromocao
+  if (/(discord\.gg\/|discord\.com\/invite\/|t\.me\/)/i.test(texto) ||
+      /(se inscreve|meu canal|segue la|entra no meu servidor)/.test(norm) && /https?:\/\//.test(texto)) {
+    regra = 2; motivo = 'nada de spam nem autopromocao sem autorizacao';
+  }
+  // Regra 5/2: marcar todo mundo
+  else if (/@(everyone|here)\b/.test(texto)) {
+    regra = 5; motivo = 'nada de marcar todo mundo pra floodar o servidor';
+  }
+  // Regra 11: dado pessoal (CPF/telefone)
+  else if (/\b\d{3}\.?\d{3}\.?\d{3}-?\d{2}\b/.test(texto) || /\(\d{2}\)\s?9?\d{4}-?\d{4}/.test(texto)) {
+    regra = 11; motivo = 'nada de compartilhar dados pessoais no chat';
+  }
+  // Regra 2/5: flood (5 mensagens em 5 segundos)
+  if (!regra) {
+    const agora = Date.now();
+    const lista = (ritmoMensagens.get(message.author.id) || []).filter((t) => agora - t < 5000);
+    lista.push(agora);
+    ritmoMensagens.set(message.author.id, lista);
+    if (lista.length >= 5) {
+      regra = 2; motivo = 'nada de flood/spam no chat';
+      ritmoMensagens.set(message.author.id, []);
+    }
+  }
+  if (!regra) return false;
+  try { await message.delete(); } catch (e) { /* sem permissao, segue */ }
+  await aplicarAdvertencia(message, regra, motivo);
+  return true;
+}
+
+
+// --- Cortes do Cortador Automatico: posta os mp4 novos no canal de cortes ---
+const PASTA_CORTES = 'C:\\Users\\lospr\\Videos\\Cortador Automatico\\saida\\cortes';
+const CORTES_POSTADOS = path.join(__dirname, 'cortes-postados.json');
+
+function listarCortesNovos() {
+  if (!fs.existsSync(PASTA_CORTES)) return [];
+  let postados = [];
+  try { postados = JSON.parse(fs.readFileSync(CORTES_POSTADOS, 'utf8')); } catch (e) { postados = []; }
+  const achados = [];
+  for (const sub of fs.readdirSync(PASTA_CORTES)) {
+    const dir = path.join(PASTA_CORTES, sub);
+    let stat;
+    try { stat = fs.statSync(dir); } catch (e) { continue; }
+    if (!stat.isDirectory()) continue;
+    for (const arq of fs.readdirSync(dir)) {
+      if (!arq.toLowerCase().endsWith('.mp4')) continue;
+      const full = path.join(dir, arq);
+      if (!postados.includes(full)) achados.push(full);
+    }
+  }
+  return achados.sort();
+}
+
+function comprimirSePreciso(arquivo) {
+  return new Promise((resolve) => {
+    const limite = 24 * 1024 * 1024;
+    let tamanho = 0;
+    try { tamanho = fs.statSync(arquivo).size; } catch (e) { return resolve(arquivo); }
+    if (tamanho <= limite) return resolve(arquivo);
+    const saida = arquivo.replace(/\.mp4$/i, '-discord.mp4');
+    const proc = spawn('ffmpeg', ['-y', '-i', arquivo, '-vf', 'scale=720:-2', '-c:v', 'libx264', '-crf', '30', '-preset', 'veryfast', '-c:a', 'aac', '-b:a', '96k', saida], { stdio: 'ignore', windowsHide: true });
+    proc.on('error', () => resolve(arquivo));
+    proc.on('close', (code) => resolve(code === 0 && fs.existsSync(saida) ? saida : arquivo));
+  });
+}
+
+async function postarCortes(message) {
+  const canal = message.guild.channels.cache.find((c) => c.isTextBased && c.isTextBased() && /corte/i.test(c.name)) || message.channel;
+  const novos = listarCortesNovos();
+  if (!novos.length) return message.reply('Nao achei corte novo pra postar, senhor. Gera la no Cortador Automatico que eu posto.');
+  const status = await message.reply('Achei ' + novos.length + ' corte(s) novo(s). Postando no #' + canal.name + ', segura ai...');
+  let postados = [];
+  try { postados = JSON.parse(fs.readFileSync(CORTES_POSTADOS, 'utf8')); } catch (e) { postados = []; }
+  let ok = 0;
+  for (const arquivo of novos) {
+    const titulo = path.basename(arquivo, '.mp4')
+      .replace(/^clipe-\d+-nota\d+-/i, '').replace(/-/g, ' ');
+    try {
+      const enviar = await comprimirSePreciso(arquivo);
+      await canal.send({ content: '✂️ **' + titulo + '**', files: [enviar] });
+      postados.push(arquivo);
+      fs.writeFileSync(CORTES_POSTADOS, JSON.stringify(postados));
+      ok++;
+    } catch (e) {
+      console.error('[cortes] falhou', arquivo, e && e.message);
+    }
+  }
+  agendarSyncEstado();
+  return status.edit(ok
+    ? 'Postei ' + ok + ' corte(s) no #' + canal.name + ', senhor. ✂️'
+    : 'Nao consegui postar os cortes (confere se o arquivo nao passou do limite do Discord).');
+}
+
+client.on('messageCreate', async (message) => {
+  // v69: ignora TODAS as mensagens do proprio bot e qualquer coisa no
+  // #golem-controle (heartbeat/estado nao geram XP, organizacao nem sync)
+  if (message.author.id === client.user.id) {
+    if (/pedir|musica/.test(normTxt(message.channel.name || ''))) {
+      const anterior = ultimaMsgBot.get(message.channel.id);
+      if (anterior && anterior.id !== message.id) anterior.delete().catch(() => {});
+      ultimaMsgBot.set(message.channel.id, message);
+    }
+    return;
+  }
+  if (/golem-controle/.test(normTxt(message.channel.name || ''))) return;
+  if (message.author.bot || !message.guild) return;
+  if (!instanciaAtiva) return; // v67: PC reserva nao processa nada
+  try { registrarXp(message); } catch (e) {}
+
+  // Organizacao automatica: download fora do canal de downloads vai pra la
+  const nomeCanal = normTxt(message.channel.name || '');
+  const ehPalworld = /(palworld|\bpals?\b|lamball|cattiva|chillet|lifmunk|foxparks|pengullet|depresso|daedream|rushoar|celaray|direhowl|gobfin|hangyu|mossanda|woolipop|caprity|melpaca|eikthyrdeer|nitewing|ribbuny|incineram|arsox|dumud|cawgnito|leezpunk|loupmoon|galeclaw|robinquill|gorirat|beegarde|elizabee|grintale|sweepa|chikipi|univolt|foxicle|pyrin|reindrix|rayhound|kitsun|dinossom|surfent|maraith|digtoise|tombat|lovander|flambelle|vanwyrm|bushi|beakon|ragnahawk|katress|wixen|verdash|sibelyx|elphidran|kelpsea|azurobe|cryolinx|blazehowl|relaxaurus|petallia|kingpaca|mammorest|wumpo|warsect|fenglope|felbat|quivern|blazamut|helzephyr|astegon|menasting|anubis|jormuntide|suzaku|grizzbolt|lyleen|orserk|shadowbeak|paladius|necromus|frostallion|jetragon|esfera pal)/i.test((message.content || '') + ' ' + [...message.attachments.values()].map((a) => a.name || '').join(' '));
+  const ehDownload = !SO_PC && !ehPalworld && (message.attachments.size > 0 ||
+    /(https?:\/\/\S+\.(zip|rar|7z|exe|msi|apk|iso|torrent)\b|mediafire|mega\.nz|drive\.google|dropbox|pixeldrain|gofile)/i.test(message.content) ||
+    (/\bdownload\b/i.test(message.content) && /https?:\/\//.test(message.content)));
+  if (ehDownload && !/dwonload|download/.test(nomeCanal)) {
+    const destino = [...message.guild.channels.cache.values()].find((c) => c.type === 0 && /dwonload|download/.test(normTxt(c.name)));
+    if (destino) {
+      const anexos = [...message.attachments.values()].map((a) => a.url).join('\n');
+      await destino.send('📥 Download de <@' + message.author.id + '> (movido do #' + message.channel.name + '):\n' + (message.content || '') + (anexos ? '\n' + anexos : '')).catch(() => {});
+      await message.delete().catch(() => {});
+      const aviso = await message.channel.send('<@' + message.author.id + '> movi seu download pro <#' + destino.id + '>, pra manter organizado. 📥').catch(() => null);
+      if (aviso) setTimeout(() => aviso.delete().catch(() => {}), 15000);
+      return;
+    }
+  }
+
+  // Organizacao total: cada coisa no seu canal
+  const textoNorm = normTxt(message.content || '');
+  const acharCanal = (padrao) => [...message.guild.channels.cache.values()].find((c) => c.type === 0 && padrao.test(normTxt(c.name)));
+  const moverPara = async (destino, rotulo) => {
+    if (!destino || destino.id === message.channel.id) return false;
+    const anexos = [...message.attachments.values()].map((a) => a.url).join('\n');
+    await destino.send(rotulo + ' de <@' + message.author.id + '> (movido do #' + message.channel.name + '):\n' + (message.content || '') + (anexos ? '\n' + anexos : '')).catch(() => {});
+    await message.delete().catch(() => {});
+    const aviso = await message.channel.send('<@' + message.author.id + '> movi isso pro <#' + destino.id + '>, cada coisa no seu canal. 📌').catch(() => null);
+    if (aviso) setTimeout(() => aviso.delete().catch(() => {}), 15000);
+    return true;
+  };
+  if (!SO_PC && !/so-para-adm|so para adm/.test(nomeCanal)) {
+    if (ehPalworld && await moverPara(acharCanal(/palworld/), '🐾 Palworld')) return;
+    if (/(tiktok\.com|youtube\.com\/shorts|clips\.twitch|twitch\.tv\/\S+\/clip)/i.test(message.content) &&
+        await moverPara(acharCanal(/corte/), '✂️ Corte de live')) return;
+    if (/(store\.steampowered|epicgames\.com\/.*(free|gratis)|promocao|desconto de \d+%)/i.test(textoNorm) &&
+        await moverPara(acharCanal(/promo/), '🎮 Promoção')) return;
+    if (/(joga|jogar|queria ver|quero ver|faz live de|streama)/.test(textoNorm) && textoNorm.length > 12 &&
+        !/pedir-musica|pedir musica/.test(nomeCanal) &&
+        await moverPara(acharCanal(/conteudo|jogos-que/), '🎮 Sugestão de jogo')) return;
+    // Link solto no pedir-musica (que nao e de musica) vai pro chat-geral
+    if (/pedir-musica|pedir musica/.test(nomeCanal) && /https?:\/\//.test(message.content) &&
+        !/(youtube\.com|youtu\.be|spotify\.com)/i.test(message.content) &&
+        !/^(golem|!)?\s*(tocar|toca|adiciona|coloca|bota)/.test(textoNorm)) {
+      console.log('[ORGANIZADOR] link solto no pedir-musica -> chat-geral');
+      if (await moverPara(acharCanal(/chat-general|chat-geral/), '🔗')) return;
+    }
+    // Conversa solta no pedir-musica (sem ser comando) vai pro chat-geral
+    if (/pedir-musica|pedir musica/.test(nomeCanal) &&
+        !/^(golem|!)?\s*(tocar|toca|fila|pular|parar|pausar|continuar|adiciona|coloca|bota|tira|ver a|a lista|lista|playlist|promocoes|regras|entrar|sair|versao|atualizar|reiniciar|restart|meme|ranking|rank|nivel|automatico|autoplay|embelezar|expulsar|organizar|cortes|postar cortes)/.test(textoNorm) &&
+        !/(preferencia|toca agora|toca primeiro)/.test(textoNorm) &&
+        message.content.trim().length > 0) {
+      if (await moverPara(acharCanal(/chat-general|chat-geral/), '💬')) return;
+    }
+  }
+
+  if (await fiscalizar(message).catch(() => false)) return;
+  let content = message.content.trim().replace(/^!/, '');
+  const mentioned = message.mentions && message.mentions.has(client.user.id);
+  if (mentioned) content = content.replace(/<@!?\d+>/g, '').trim();
+  // Aceita chamar pelo nome: "golem toca ..." ou "golem, qual a boa?"
+  // Aceita "golem ...", "eai golem ...", "oi golem", "fala golem" etc.
+  const calledByName = /^(eai|eae|oi|ola|fala|opa|hey|salve)?[, ]*golem\b/i.test(content);
+  if (calledByName) content = content.replace(/^(eai|eae|oi|ola|fala|opa|hey|salve)?[, ]*golem[, ]*/i, '');
+  const firstSpace = content.indexOf(' ');
+  const firstWord = firstSpace === -1 ? content : content.slice(0, firstSpace);
+  const rest = firstSpace === -1 ? '' : content.slice(firstSpace + 1).trim();
+  const cmd = matchCommand(firstWord);
+  const lower = content.toLowerCase();
+  const session = sessions.get(message.guild.id);
+
+  try {
+    // Apagar as proprias mensagens quando pedirem:
+    // "apaga isso", "apaga sua mensagem", "apaga suas ultimas 5 mensagens"
+    const norm = content.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+
+    // "o que ta tocando?" e pergunta, nao pedido de musica
+    if (/(o ?que|qual|que musica|ta tocando|esta tocando|tocando agora|tocando ai)/.test(norm) && /(tocando|agora)/.test(norm) && !/^(tocar|toca|play|bota|coloca)\b/.test(norm)) {
+      if (!session || !session.current) return message.reply('Nao tem nada tocando agora, senhor. A fila ta vazia.');
+      const numero = (session.tocadas || 0) + 1;
+      const total = (session.tocadas || 0) + 1 + session.queue.length;
+      return message.reply({ embeds: [embedMusica(session.current, '🎵 Tocando agora (' + numero + ' de ' + total + ')')] });
+    }
+
+    // "tira a 4 da lista" = remover musica numero N da fila (nao e regra!)
+    const tirarMatch = norm.match(/\b(tira|tirar|remove|remover|apaga|apagar|exclui|excluir)\b[^0-9]*(\d{1,3})\b/);
+    if (tirarMatch && /(lista|fila|playlist|musica|numero|posicao)/.test(norm)) {
+      if (!session || (!session.current && !session.queue.length)) {
+        return message.reply('A fila ta vazia, nao tem o que tirar.');
+      }
+      const numeroAtual = (session.tocadas || 0) + 1;
+      const alvo = parseInt(tirarMatch[2], 10);
+      if (alvo === numeroAtual && session.current) {
+        return message.reply('A ' + alvo + ' e a que ta tocando agora. Pra tirar ela, manda `pular`.');
+      }
+      const idx = alvo - numeroAtual - 1;
+      if (idx < 0 || idx >= session.queue.length) {
+        return message.reply('Nao tem musica numero ' + alvo + ' na fila. Manda `ver a playlist` pra conferir os numeros.');
+      }
+      const faixa = session.queue[idx];
+      if (faixa.pedidoPor && faixa.pedidoPor !== message.author.id && !ehChefe(message)) {
+        return message.reply('A musica ' + alvo + ' foi pedida por **' + (faixa.pedidoPorNome || 'outra pessoa') + '**. So quem pediu pode tirar ela da lista.');
+      }
+      session.queue.splice(idx, 1);
+      saveQueueState(message.guild.id);
+      return message.reply('Tirei a ' + alvo + ' da lista: **' + faixa.title + '**. Sobraram ' + session.queue.length + ' na fila.');
+    }
+
+    // "adiciona a musica X" e "da preferencia / toca agora X"
+    const querPreferencia = /(preferencia|toca primeiro|tocar primeiro|na frente|toca agora|tocar agora|comeca a tocar|comecar a tocar)/.test(norm);
+    const querAdicionar = /^(adiciona|adicionar|coloca|colocar|bota|botar|poe)\b/.test(norm) && /musica/.test(norm) && !/(playlist|plalist|plist)/.test(norm);
+    if (querPreferencia || querAdicionar) {
+      const s = await ensureSession(message);
+      if (!s) return message.reply('Entra num canal de voz primeiro que eu vou atras.');
+      const limpo = norm.replace(/[^a-z0-9 ]/g, '');
+      let idxFila = -1;
+      // "da preferencia pra 3" = puxa a numero 3 da lista, nao busca musica chamada "3"
+      const numPref = querPreferencia && (norm.match(/numero\s*(\d+)/) || norm.match(/preferencia\s+(?:pra|para|pro|na|no)?\s*(?:musica\s*)?(\d+)/) || norm.match(/\b(\d+)\s+(?:da|na|de)\s+(?:lista|fila|playlist)/));
+      if (numPref) {
+        const alvo = parseInt(numPref[1], 10);
+        const numeroAtual = (s.tocadas || 0) + 1;
+        idxFila = alvo - numeroAtual - 1;
+        if (alvo === numeroAtual) return message.reply('A numero ' + alvo + ' ja ta tocando, senhor.');
+        if (idxFila < 0 || idxFila >= s.queue.length) return message.reply('Nao tem numero ' + alvo + ' na lista. Confere com `ver a playlist`.');
+      } else if (querPreferencia) {
+        idxFila = s.queue.findIndex((t) => {
+          const titulo = t.title.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9 ]/g, '');
+          return titulo.split(' ').some((w) => w.length >= 3 && limpo.includes(w));
+        });
+      }
+      let faixa;
+      if (idxFila >= 0) {
+        faixa = s.queue.splice(idxFila, 1)[0];
+      } else {
+        let query = content.replace(/^(adiciona|adicionar|coloca|colocar|bota|botar|põe|poe)\s+(a\s+)?(música|musica\s+)?/i, '')
+          .replace(/^.*?(música|musica)\s+/i, '')
+          .replace(/\s+(da|dá|de)\s+prefer[êe]ncia.*$/i, '')
+          .replace(/^(pode\s+)?(começar|comecar)\s+a\s+tocar\s+agora\s+/i, '')
+          .trim();
+        if (!query) return message.reply('Qual musica? Fala o nome que eu coloco.');
+        const status = await message.reply('Procurando **' + query + '**...');
+        try {
+          const tracks = await resolveTracks(query);
+          faixa = tracks[0];
+          faixa.pedidoPor = message.author.id;
+          faixa.pedidoPorNome = message.author.username;
+          await status.delete().catch(() => {});
+        } catch (err) {
+          return status.edit('Nao consegui achar isso: `' + err.message + '`');
+        }
+      }
+      if (querPreferencia) {
+        s.queue.unshift(faixa);
+        saveQueueState(message.guild.id);
+        if (s.current) {
+          const podePularAtual = !s.current.pedidoPor || s.current.pedidoPor === message.author.id || ehChefe(message);
+          if (!podePularAtual) {
+            return message.reply('⭐ **' + faixa.title + '** foi pra frente da fila e toca assim que a atual acabar (a atual e de **' + (s.current.pedidoPorNome || 'outra pessoa') + '**, nao posso pular ela).');
+          }
+          message.reply('⭐ Preferencia dada: **' + faixa.title + '** tocando agora. A que tava tocando volta como proxima.');
+          s.queue.splice(1, 0, s.current);
+          saveQueueState(message.guild.id);
+          s.player.stop();
+        } else {
+          message.reply('⭐ **' + faixa.title + '** vai ser a primeira.');
+          playNext(message.guild.id);
+        }
+        return;
+      }
+      s.queue.push(faixa);
+      saveQueueState(message.guild.id);
+      if (!s.current) playNext(message.guild.id);
+      return message.reply({ embeds: [embedMusica(faixa, '➕ Adicionado na fila (posicao ' + ((s.tocadas || 0) + (s.current ? 1 : 0) + s.queue.length) + ')')] });
+    }
+
+    const verboApagar = /(apag\w*|delet\w*|remov\w*|limp\w*|exclu\w*)/.test(norm);
+    const objetoApagar = /(mensagem|mensagens|isso|essa|esse|suas|minhas|minha|tudo|todas|ultimas|ultima|chat|canal|aqui)/.test(norm);
+    if (verboApagar && objetoApagar &&
+        (/^(golem[, ]*)?(apag\w*|delet\w*|remov\w*|limp\w*|exclu\w*|tira|tirar)\b/.test(norm) || mentioned || calledByName)) {
+      if (!ehChefe(message)) {
+        return message.reply('Apagar mensagem eu so faco se o Pedrao_PH ou o Golem_Sinistro pedir. Pra voce, musica e pesquisa tao liberados.');
+      }
+      const numMatch = norm.match(/(\d+)/);
+      let qtd = numMatch ? parseInt(numMatch[1], 10) : (/(mensagens|tudo|suas|minhas|todas)/.test(norm) ? 10 : 1);
+      qtd = Math.max(1, Math.min(qtd, 50));
+      // De quem apagar: "minhas" = de quem pediu; "suas" = do Golem;
+      // "tudo/todas" = todo mundo (so quem tem permissao de moderar pode pedir)
+      const querMinhas = /\bminhas?\b/.test(norm);
+      const querTudo = /(tudo|todas)/.test(norm);
+      const podeModerar = message.member && message.member.permissions &&
+        (message.member.permissions.has('ManageMessages') || message.member.permissions.has('Administrator'));
+      if (querTudo && !podeModerar) {
+        return message.reply('Apagar mensagem de todo mundo so quem modera o servidor pode pedir.');
+      }
+      const limparTudo = querTudo && !numMatch;
+      if (limparTudo) {
+        const status = await message.reply('Limpando o canal inteiro, senhor. Segura ai...');
+        let total = 0;
+        try { await message.delete(); } catch (e) { /* segue */ }
+        for (let lote = 0; lote < 20; lote++) {
+          const msgs = await message.channel.messages.fetch({ limit: 100 });
+          const lista = [...msgs.values()].filter((m) => m.id !== status.id);
+          if (!lista.length) break;
+          let apagadasLote = 0;
+          try {
+            const res = await message.channel.bulkDelete(lista, true);
+            apagadasLote = res.size;
+          } catch (e) { /* lote com mensagem velha demais, vai uma a uma */ }
+          if (apagadasLote < lista.length) {
+            for (const m of lista) {
+              try { await m.delete(); apagadasLote++; } catch (e) { /* ja apagada ou sem permissao */ }
+            }
+          }
+          total += apagadasLote;
+          if (!apagadasLote) break;
+        }
+        await status.edit(total ? 'Canal limpo: apaguei ' + total + ' mensagem(ns).' : 'Nao consegui apagar nada aqui (confere minha permissao de Gerenciar mensagens).').catch(() => {});
+        setTimeout(() => status.delete().catch(() => {}), 8000);
+        return;
+      }
+      const recentes = await message.channel.messages.fetch({ limit: 100 });
+      const dele = [...recentes.values()].filter((m) => {
+        if (m.id === message.id) return false;
+        if (querTudo) return true;
+        if (querMinhas) return m.author.id === message.author.id;
+        return m.author.id === client.user.id;
+      }).slice(0, qtd);
+      let apagadas = 0;
+      for (const m of dele) {
+        try { await m.delete(); apagadas++; } catch (e) { /* ja era */ }
+      }
+      // Tenta apagar o pedido tambem (precisa de permissao; se nao tiver, ignora)
+      try { await message.delete(); } catch (e) { /* sem permissao, tudo bem */ }
+      const aviso = await message.channel.send(
+        apagadas ? 'Apaguei ' + apagadas + ' mensagem(ns).' : 'Nao achei mensagem recente aqui pra apagar (ou estou sem permissao de Gerenciar mensagens).'
+      );
+      setTimeout(() => aviso.delete().catch(() => {}), 5000);
+      return;
+    }
+
+    if (/(post\w*|envi\w*|mand\w*|public\w*).{0,20}cortes?/.test(norm) || /^cortes?$/.test(norm)) {
+      if (!ehChefe(message)) return message.reply('Postar corte eu so faco se o Pedrao_PH ou o Golem_Sinistro pedir.');
+      return postarCortes(message);
+    }
+
+    if (/(troca|trocar|muda|mudar|coloca|colocar|bota|botar).*(foto|perfil)|(foto|perfil).*(troca|trocar|muda|mudar)/.test(norm)) {
+      if (!ehChefe(message)) return message.reply('Foto eu so troco se o Pedrao_PH ou o Golem_Sinistro pedir.');
+      try {
+        await client.user.setAvatar(path.join(__dirname, 'golem-foto.png'));
+        return message.reply('📸 Foto trocada, senhor. Agora eu tenho cara.');
+      } catch (e) { return message.reply('Nao consegui trocar a foto: ' + e.message); }
+    }
+
+    if (/^(expulsar bots|expulsa os bots|limpar bots|tirar os bots)$/.test(norm)) {
+      if (!ehChefe(message)) return message.reply('Expulsar bot eu so faco se o Pedrao_PH ou o Golem_Sinistro pedir.');
+      const manter = /24\/7|gam(es|ing) gateway|golem/i;
+      const membros = await message.guild.members.fetch();
+      const alvos = [...membros.values()].filter((m) => m.user.bot && m.id !== client.user.id && !manter.test(m.user.username) && !manter.test(m.displayName || ''));
+      if (!alvos.length) return message.reply('Nao achei nenhum bot pra expulsar, senhor.');
+      const expulsos = [], falhas = [];
+      for (const m of alvos) {
+        try { await m.kick('Limpeza de bots pedida pelo chefe'); expulsos.push(m.user.username); }
+        catch (e) { falhas.push(m.user.username); }
+      }
+      return message.reply('🚪 Expulsei: **' + (expulsos.join(', ') || 'nenhum') + '**' +
+        (falhas.length ? '\n⚠️ Nao consegui (permissao/cargo acima do meu): **' + falhas.join(', ') + '** — esses voce expulsa na mao, senhor.' : '') +
+        '\nFicaram: Golem, 24/7 e Games Gateway.');
+    }
+
+    if (/^(meme|manda um meme|posta um meme)$/.test(norm)) {
+      const canal = canalPorNome(message.guild, /memes/) || message.channel;
+      const ok = await postarMeme(canal);
+      return message.reply(ok ? '😂 Meme postado no #' + canal.name : 'Nao consegui pegar meme agora, tenta de novo daqui a pouco.');
+    }
+
+    if (/^(autoplay|automatico|modo automatico)( (liga|ligar|desliga|desligar|on|off))?$/.test(norm)) {
+      const sessao = sessions.get(message.guild.id);
+      if (!sessao) return message.reply('Entra numa call e pede uma musica primeiro, ai eu ligo o automatico.');
+      const querDesligar = /desliga|off/.test(norm);
+      const querLigar = /liga|on/.test(norm) && !querDesligar;
+      sessao.autoplay = querDesligar ? false : querLigar ? true : sessao.autoplay === false;
+      if (sessao.autoplay && !sessao.current && !sessao.queue.length) playNext(message.guild.id);
+      return message.reply(sessao.autoplay ? '🤖 Modo automatico **LIGADO**: acabou a fila de voces, eu busco musica no hype sozinho.' : '🤖 Modo automatico **DESLIGADO**: so toca o que voces pedirem.');
+    }
+
+    if (cmd === 'versao' && !rest) {
+      return message.reply('🤖 Golem **v' + VERSAO_ATUAL + '** rodando no PC **' + NOME_PC + '** (' + (instanciaAtiva ? 'principal' : 'reserva') + ')' +
+        (atualizacaoPendente > VERSAO_ATUAL ? '. ⚠️ Atualizacao pra **v' + atualizacaoPendente + '** pendente/obrigatoria.' : '. Sem atualizacao pendente.'));
+    }
+
+    if (cmd === 'atualizar' && !rest) {
+      if (!ehChefe(message)) return message.reply('Atualizar eu so faco se o Pedrao_PH ou o Golem_Sinistro pedir.');
+      await message.reply('🔎 Conferindo se tem versao nova do Golem...');
+      const achou = await verificarAtualizacao('manual');
+      if (!achou) return message.reply('Ja to na versao mais nova (v' + VERSAO_ATUAL + '), senhor. Ou nao consegui falar com o servidor de atualizacao — vou tentar de novo sozinho (backoff), olha o console.');
+      return message.reply('⬆️ Achei versao nova: atualizando obrigatoriamente e reiniciando, senhor.');
+      return;
+    }
+
+    if (/^reiniciar( o)?( bot| golem)?$/.test(norm) || norm === 'restart') {
+      if (!ehChefe(message)) return message.reply('Reiniciar eu so faco se o Pedrao_PH ou o Golem_Sinistro pedir.');
+      await message.reply('🔄 Reiniciando com a versao mais nova... ja volto, senhor.');
+      try {
+        const versoes = fs.readdirSync(__dirname).filter((f) => /^index-v\d+\.txt$/.test(f))
+          .sort((a, b) => parseInt(a.match(/\d+/)[0], 10) - parseInt(b.match(/\d+/)[0], 10));
+        if (versoes.length) fs.copyFileSync(path.join(__dirname, versoes[versoes.length - 1]), path.join(__dirname, 'index.js'));
+      } catch (e) { console.error('[REINICIAR]', e.message); }
+      const { spawn: spawnNovo } = require('child_process');
+      const novo = spawnNovo(process.execPath, [path.join(__dirname, 'index.js')], { detached: true, stdio: 'ignore', cwd: __dirname, windowsHide: true });
+      novo.unref();
+      setTimeout(() => process.exit(0), 500);
+      return;
+    }
+
+    if (/organizar/.test(norm) && /servidor|discord|canais/.test(norm)) {
+      if (!ehChefe(message)) return message.reply('Organizar o servidor eu so faco se o Pedrao_PH ou o Golem_Sinistro pedir.');
+      const status = await message.reply('Organizando o servidor inteiro, senhor. Segura ai que demora uns segundos...');
+      const feito = await organizarServidor(message);
+      return status.edit({ content: '', embeds: [embedSimples(COR.ok, '🏆 Servidor organizado', feito.length ? feito.join('\n') : 'Ja estava tudo no lugar, senhor.')] });
+    }
+
+    if (cmd === 'embelezar' && !rest) {
+      if (!ehChefe(message)) return message.reply('Embelezar o servidor eu so faco se o Pedrao_PH ou o Golem_Sinistro pedir.');
+      const status = await message.reply('Colocando um emoji discreto em cada canal, senhor...');
+      const mudados = await embelezarCanais(message);
+      return status.edit(mudados.length
+        ? { content: '', embeds: [embedSimples(COR.ok, '✨ Servidor embelezado', mudados.join('\n'))] }
+        : 'Nenhum canal precisou de mudanca, senhor. Ja ta tudo com emoji ou fora da minha lista.');
+    }
+
+    if (cmd === 'regras' && !rest) {
+      return message.reply({ embeds: [embedSimples(COR.regras, '📜 Regras do servidor', REGRAS_SERVIDOR.join('\n') + '\n\n**Castigos automaticos:** 1a advertencia, 2a silencio de 10min, 3a silencio de 1h, 4a expulsao.')] });
+    }
+
+    if (cmd === 'entrar' && !rest) {
+      const voiceChannel = message.member && message.member.voice && message.member.voice.channel;
+      if (!voiceChannel) return message.reply('Entra num canal de voz primeiro que eu vou atras.');
+      const s = await ensureSession(message);
+      if (!s) return message.reply('Nao consegui entrar no canal de voz.');
+      if (s.current) return message.reply('Ja to aqui no **' + voiceChannel.name + '**, tocando **' + s.current.title + '**');
+      return message.reply('Entrei no **' + voiceChannel.name + '**. Manda um `tocar <musica>` que eu solto o som.');
+    }
+
+    const donoDaMusica = () => {
+      const atual = session && session.current;
+      if (!atual || !atual.pedidoPor) return true;
+      return atual.pedidoPor === message.author.id || ehChefe(message);
+    };
+    const recusaDono = () => message.reply('Essa musica foi pedida por **' + (session.current.pedidoPorNome || 'outra pessoa') + '**. So quem pediu pode pular, pausar ou parar. Respeita a fila ai.');
+
+    if (cmd === 'parar' && !rest) {
+      if (!session) return message.reply('Nao estou tocando nada neste servidor.');
+      if (!donoDaMusica()) return recusaDono();
+      destroySession(message.guild.id);
+      return message.reply('Parei tudo, limpei a fila e sai do canal de voz.');
+    }
+
+    if (cmd === 'pular' && !rest) {
+      if (!session || !session.current) return message.reply('Nao tem musica tocando para pular.');
+      if (!donoDaMusica()) return recusaDono();
+      message.reply('Pulando: **' + session.current.title + '**');
+      session.player.stop();
+      return;
+    }
+
+    if (cmd === 'pausar' && !rest) {
+      if (!session || !session.current) return message.reply('Nao tem musica tocando.');
+      if (!donoDaMusica()) return recusaDono();
+      session.player.pause(); if (session.currentStart) { session.currentOffset = (session.currentOffset || 0) + (Date.now() - session.currentStart) / 1000; session.currentStart = null; }
+      return message.reply('Pausado.');
+    }
+
+    if (cmd === 'continuar' && (!rest || normalizeWord(rest) === 'tocando')) {
+      if (session && session.current) {
+        session.player.unpause(); session.currentStart = Date.now();
+        return message.reply('Continuando.');
+      }
+      const restored = await restoreQueue();
+      if (restored) return message.reply('Retomando a fila salva.');
+      return message.reply('Nao tem musica pausada nem fila salva para retomar.');
+    }
+
+    // "cola uma playlist grande de rock", "quero uma playlist de ac/dc", "procura ai e bota uma playlist de X"
+    const playlistMatch = norm.match(/(?:playlist|plalist|plist)\s+(?:grande\s+)?(?:de|do|da|com)\s+(.+)$/);
+    const querPlaylist = playlistMatch && /(cola|bota|coloca|quero|procura|poe|toca|adiciona|manda|joga)/.test(norm);
+    if (querPlaylist) {
+      const tema = playlistMatch[1].replace(/\s+ai$/, '').trim();
+      const voiceChannel = message.member && message.member.voice && message.member.voice.channel;
+      if (!voiceChannel) return message.reply('Entra num canal de voz primeiro que eu colo a playlist de **' + tema + '**.');
+      const statusMsg = await message.reply('🎧 Procurando uma playlist de **' + tema + '**...');
+      try {
+        const data = await runYtDlpJson(['--flat-playlist', '--dump-single-json', '--no-warnings', 'ytsearch30:' + tema + ' best songs playlist']);
+        const entries = (data.entries || []).filter((e) => e && e.id && !/(playlist|mix|greatest hits|compilation|full album|best songs|coletanea)/i.test(e.title || ''));
+        if (!entries.length) return statusMsg.edit('Nao achei playlist de **' + tema + '**. Tenta outro nome.');
+        const tracks = entries.slice(0, 30).map((e) => ({ title: e.title || 'Sem titulo', url: 'https://www.youtube.com/watch?v=' + e.id, pedidoPor: message.author.id, pedidoPorNome: message.author.username }));
+        const s = await ensureSession(message);
+        if (!s) return statusMsg.edit('Nao consegui entrar no canal de voz.');
+        const wasIdle = !s.current && s.queue.length === 0;
+        s.queue.push(...tracks);
+        if (!wasIdle) saveQueueState(message.guild.id);
+        await statusMsg.edit({ content: '', embeds: [embedSimples(COR.fila, '🎧 Playlist de ' + tema + ' colada!', '**' + tracks.length + ' musicas** entraram na fila. Usa `ver a playlist` pra conferir.')] });
+        if (wasIdle) playNext(message.guild.id);
+      } catch (err) {
+        console.error('[ERRO PLAYLIST]', err.message);
+        return statusMsg.edit('Deu ruim procurando a playlist: `' + err.message + '`');
+      }
+      return;
+    }
+
+    if (/^(ranking|rank|top|nivel|meu nivel)$/.test(norm.trim())) {
+      const lista = Object.entries(xpDados).sort((a, b) => b[1].xp - a[1].xp).slice(0, 10);
+      if (!lista.length) return message.reply('Ninguem tem XP ainda. Conversa ai que comeca a contar.');
+      const linhas = lista.map(([, d], i) => '`' + (i + 1) + '.` **' + d.nome + '** — nivel ' + nivelDe(d.xp) + ' (' + d.xp + ' XP)');
+      return message.reply({ embeds: [embedSimples(COR.promo, '🏆 Ranking do servidor', linhas.join('\n'))] });
+    }
+
+    const enqueteMatch = content.match(/^enquete[: ]+(.+)/i);
+    if (enqueteMatch) {
+      const opcoes = enqueteMatch[1].split('|').map((s) => s.trim()).filter(Boolean);
+      if (opcoes.length < 2) return message.reply('Uso: `enquete Pergunta? | opcao 1 | opcao 2`');
+      const emojis = ['1️⃣', '2️⃣', '3️⃣', '4️⃣', '5️⃣'];
+      const msg = await message.channel.send({ embeds: [embedSimples(COR.fila, '📊 Enquete', '**' + opcoes[0] + '**\n' + opcoes.slice(1).map((o, i) => emojis[i] + ' ' + o).join('\n'))] });
+      for (let i = 0; i < opcoes.length - 1 && i < 5; i++) await msg.react(emojis[i]).catch(() => {});
+      return;
+    }
+
+    if (/^sorteio\b/.test(norm.trim())) {
+      if (!ehChefe(message)) return message.reply('Sorteio so o Pedrao_PH ou o Golem_Sinistro comeca. Fica de olho que ja ja tem um.');
+      const msg = await message.channel.send({ embeds: [embedSimples(COR.promo, '🎁 SORTEIO!', 'Reage com 🎉 nessa mensagem pra participar! O vencedor sai em 60 segundos.')] });
+      await msg.react('🎉').catch(() => {});
+      setTimeout(async () => {
+        try {
+          const atual = await message.channel.messages.fetch(msg.id);
+          const reacao = atual.reactions.cache.get('🎉');
+          const usuarios = reacao ? [...(await reacao.users.fetch()).values()].filter((u) => !u.bot) : [];
+          if (!usuarios.length) return message.channel.send('🎁 Sorteio encerrado: ninguem participou. Vacilo!');
+          const vencedor = usuarios[Math.floor(Math.random() * usuarios.length)];
+          message.channel.send('🎉🎁 **<@' + vencedor.id + '> ganhou o sorteio!** Parabens!');
+        } catch (e) {}
+      }, 60000);
+      return;
+    }
+
+    const perguntaFila = /(como (ta|esta)|qual|que|numero|posicao|quantas?|ver|mostra|manda|quero ver).{0,30}(musica|playlist|fila|lista)/.test(norm) ||
+      /(musica|playlist|fila|lista).{0,30}(numero|posicao|tocando|agora)/.test(norm) ||
+      /^(ver|mostra|manda) (a )?(playlist|fila|lista)$/.test(norm) ||
+      /^(a )?(lista|fila|playlist)( da (playlist|fila))?$/.test(norm);
+    if (perguntaFila) {
+      if (!session || (!session.current && !session.queue.length)) {
+        return message.reply('Nao tem nada tocando agora, a fila ta vazia.');
+      }
+      const numero = (session.tocadas || 0) + 1;
+      const total = (session.tocadas || 0) + (session.current ? 1 : 0) + session.queue.length;
+      const blocos = 20;
+      const cheios = Math.max(1, Math.round((numero / total) * blocos));
+      const escala = '▰'.repeat(cheios) + '▱'.repeat(blocos - cheios);
+      const lines = ['`' + escala + '` **' + numero + '/' + total + '**'];
+      if (session.tocadas) lines.push('✅ ' + session.tocadas + ' ja tocaram');
+      if (session.current) lines.push('▶️ **' + numero + '. ' + session.current.title.replace(/[|*_`~]/g, '') + '** ← tocando agora');
+      lines.push('Faltam **' + session.queue.length + '** na fila depois dessa.');
+      session.queue.slice(0, 25).forEach((t, i) => {
+        lines.push('`' + (numero + 1 + i) + '.` ' + t.title.replace(/[|*_`~]/g, '').slice(0, 70));
+      });
+      if (session.queue.length > 25) lines.push('... e mais ' + (session.queue.length - 25) + ' depois.');
+      lines.push('', '👇 Escolhe o numero no menu pra tocar agora:');
+      return message.reply({ embeds: [embedSimples(COR.fila, '🎧 Playlist', lines.join('\n'))], components: session.queue.length ? [menuNumeros(session, numero)] : [] });
+    }
+
+    if (cmd === 'fila' && !rest) {
+      if (!session || (!session.current && !session.queue.length)) {
+        return message.reply('A fila esta vazia.');
+      }
+      const lines = [];
+      if (session.current) lines.push('🎵 **Tocando agora:** ' + session.current.title);
+      session.queue.slice(0, 10).forEach((t, i) => {
+        lines.push('`' + (i + 1) + '.` ' + t.title);
+      });
+      if (session.queue.length > 10) {
+        lines.push('... e mais ' + (session.queue.length - 10) + ' na fila.');
+      }
+      return message.reply({ embeds: [embedSimples(COR.fila, '🎧 Fila de musicas', lines.join('\n'))] });
+    }
+
+
+    if (cmd === 'promocoes' && !rest) {
+      const status = await message.reply('Procurando as promocoes de hoje...');
+      const ok = await postPromosToChannel(message.channel);
+      return status.edit(ok ? 'Ta ai em cima, senhor.' : 'Nao consegui buscar promocoes agora. Tenta de novo daqui a pouco.');
+    }
+
+    if (cmd !== 'tocar') {
+      // Conversa: marcou, chamou pelo nome, respondeu uma mensagem dele
+      // ou esta no meio de uma conversa com ele (ultimos 5 min).
+      const ativa = conversaAtiva.get(message.channel.id);
+      const continuando = ativa && ativa.userId === message.author.id && Date.now() < ativa.until;
+      let respondendoEle = false;
+      if (message.reference && message.reference.messageId) {
+        try {
+          const ref = await message.channel.messages.fetch(message.reference.messageId);
+          respondendoEle = ref.author.id === client.user.id;
+        } catch (e) { /* mensagem apagada, segue o jogo */ }
+      }
+      if ((mentioned || calledByName) && !content) {
+        conversaAtiva.set(message.channel.id, { userId: message.author.id, until: Date.now() + 5 * 60 * 1000 });
+        return message.reply(ehChefe(message) ? 'Fala, senhor. Manda ai.' : 'Fala ai. Musica ou pesquisa?');
+      }
+      if ((mentioned || calledByName || continuando || respondendoEle) && content) {
+        // Administracao do servidor: "golem cria um canal...", "expulsa o fulano"...
+        if (ADMIN_KEYWORDS.test(normTxt(content))) {
+          if (!ehChefe(message)) return message.reply('Mexer no servidor eu so faco se o Pedrao_PH ou o Golem_Sinistro pedir. Pra voce, musica e pesquisa tao liberados.');
+          await message.channel.sendTyping().catch(() => {});
+          const acao = await parseAdminAction(message, content);
+          if (acao && acao.acao && acao.acao !== 'nenhuma') {
+            try {
+              const resultado = await executeAdminAction(message, acao);
+              conversaAtiva.set(message.channel.id, { userId: message.author.id, until: Date.now() + 5 * 60 * 1000 });
+              if (resultado) return message.reply(resultado);
+            } catch (e) {
+              return message.reply('Nao consegui fazer isso: `' + e.message + '` (confere minhas permissoes e se meu cargo ta acima do cargo da pessoa)');
+            }
+          }
+        }
+        await message.channel.sendTyping().catch(() => {});
+        const reply = await groqChat(message.channel.id, message.author.username, content);
+        // Conversa vai pro chat-geral: fora dele, responde la e chama a pessoa
+        const canalGeral = [...message.guild.channels.cache.values()].find((c) => c.type === 0 && /chat-general|chat-geral/.test(normTxt(c.name)));
+        if (reply && canalGeral && message.channel.id !== canalGeral.id) {
+          await canalGeral.send('<@' + message.author.id + '> ' + reply.slice(0, 1800)).catch(() => {});
+          conversaAtiva.set(canalGeral.id, { userId: message.author.id, until: Date.now() + 5 * 60 * 1000 });
+          return message.reply('Conversa e no <#' + canalGeral.id + '>, te respondi la. 💬');
+        }
+        // Renova a conversa: proximas mensagens dele aqui nao precisam de nome
+        conversaAtiva.set(message.channel.id, { userId: message.author.id, until: Date.now() + 5 * 60 * 1000 });
+        if (reply) return message.reply(reply.slice(0, 1900));
+        return message.reply('Minha cabeca (Groq) nao respondeu agora. Confere se a chave ta no groq-key.txt.');
+      }
+      return;
+    }
+    const query = rest;
+    if (SO_NUVEM) return message.reply('Musica e no PC do Pedrao: quando ele tiver ligado eu toco. Por aqui eu cuido do servidor 24h. 🎵');
+    if (!query) {
+      return message.reply('Uso: `tocar <link do YouTube, link de playlist ou nome da musica>`');
+    }
+
+    const voiceChannel = message.member && message.member.voice && message.member.voice.channel;
+    if (!voiceChannel) {
+      return message.reply('Entre em um canal de voz primeiro antes de usar `tocar`.');
+    }
+
+    const statusMsg = await message.reply('Procurando...');
+    let tracks;
+    try {
+      tracks = await resolveTracks(query);
+    } catch (err) {
+      console.error('[ERRO BUSCA]', err.message);
+      return statusMsg.edit('Nao consegui achar isso: `' + err.message + '`');
+    }
+
+    const s = await ensureSession(message);
+    if (!s) return statusMsg.edit('Nao consegui entrar no canal de voz.');
+
+    const wasIdle = !s.current && s.queue.length === 0;
+    tracks.forEach((t) => { t.pedidoPor = message.author.id; t.pedidoPorNome = message.author.username; });
+    s.queue.push(...tracks);
+    if (!wasIdle) saveQueueState(message.guild.id);
+
+    if (tracks.length === 1) {
+      await statusMsg.edit(wasIdle
+        ? { content: '', embeds: [embedSimples(COR.musica, '🎵 Entrando no canal ' + voiceChannel.name, 'Preparando **' + tracks[0].title + '**...')] }
+        : { content: '', embeds: [embedMusica(tracks[0], '➕ Adicionado na fila (posicao ' + s.queue.length + ')')] });
+    } else {
+      await statusMsg.edit({ content: '', embeds: [embedSimples(COR.fila, '🎧 Playlist adicionada', '**' + tracks.length + ' musicas** entraram na fila.')] });
+    }
+
+    if (wasIdle) playNext(message.guild.id);
+  } catch (err) {
+    console.error('[ERRO]', err);
+    message.reply('Deu um erro aqui: `' + err.message + '`').catch(() => {});
+  }
+});
+
+// ===== v24: boas-vindas, alerta de live, XP/ranking, log, enquete, sorteio =====
+function canalPorNome(guild, padrao) {
+  return [...guild.channels.cache.values()].find((c) => c.type === 0 && padrao.test(normTxt(c.name))) || null;
+}
+
+if (!SO_PC) {
+  client.on('guildMemberAdd', async (member) => {
+    if (!instanciaAtiva) return;
+    const novato = member.guild.roles.cache.find((r) => /novato/.test(normTxt(r.name)));
+    if (novato) member.roles.add(novato).catch(() => {});
+    const geral = canalPorNome(member.guild, /chat-general|chat-geral/);
+    if (geral) {
+      geral.send({ embeds: [embedSimples(COR.ok, '👋 Bem-vindo(a) ao Servidor de Live!',
+        'Salve, <@' + member.id + '>! 🎮\nDa uma lida nas `regras`, pede musica no canal de musica e fica de olho no canal de notificacao de live.\nZoeira liberada, ofensa nao. Bora!')] }).catch(() => {});
+    }
+    const log = canalPorNome(member.guild, /so-para-adm|so para adm/);
+    if (log) log.send('📥 **' + member.user.username + '** entrou no servidor.').catch(() => {});
+  });
+  client.on('guildMemberRemove', async (member) => {
+    if (!instanciaAtiva) return;
+    const log = canalPorNome(member.guild, /so-para-adm|so para adm/);
+    if (log) log.send('📤 **' + member.user.username + '** saiu do servidor.').catch(() => {});
+  });
+  client.on('messageDelete', async (msg) => {
+    if (!instanciaAtiva) return;
+    if (!msg.guild || (msg.author && msg.author.bot)) return;
+    const log = canalPorNome(msg.guild, /so-para-adm|so para adm/);
+    if (log && msg.channel.id !== log.id) {
+      log.send('🗑️ Mensagem apagada em #' + msg.channel.name + ' de **' + (msg.author ? msg.author.username : '?') + '**: ' + String(msg.content || '(sem texto)').slice(0, 300)).catch(() => {});
+    }
+  });
+
+  // Alerta de live do Golem_Sinistro na Twitch
+  let estavaAoVivo = false;
+  setInterval(async () => {
+    if (!instanciaAtiva) return;
+    try {
+      const r = await fetch('https://decapi.me/twitch/uptime/golem_sinistro');
+      const txt = (await r.text()).trim();
+      const aoVivo = !/offline/i.test(txt);
+      if (aoVivo && !estavaAoVivo) {
+        for (const guild of client.guilds.cache.values()) {
+          const embedLive = embedSimples(0x9146ff, '🔴 Golem_Sinistro ta AO VIVO!',
+            'Corre pra live: https://www.twitch.tv/golem_sinistro\nConvite do servidor: https://discord.gg/Ju4mTxDAFh');
+          const canal = canalPorNome(guild, /notifica/);
+          if (canal) canal.send({ embeds: [embedLive] }).catch(() => {});
+          const anuncios = canalPorNome(guild, /anuncios/);
+          if (anuncios) anuncios.send({ content: '@everyone 🔴 **LIVE COMECOU!**', embeds: [embedLive] }).catch(() => {});
+        }
+      }
+      estavaAoVivo = aoVivo;
+    } catch (e) { /* sem rede, tenta de novo depois */ }
+  }, 2 * 60 * 1000);
+
+  // Alerta de live no TikTok (@golem_sinistrotwitch)
+  let estavaAoVivoTikTok = false;
+  setInterval(async () => {
+    if (!instanciaAtiva) return;
+    try {
+      const r = await fetch('https://www.tiktok.com/@golem_sinistrotwitch/live', { headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' } });
+      const html = await r.text();
+      const aoVivo = /"isLive":true|"liveRoomStatus":1/.test(html);
+      if (aoVivo && !estavaAoVivoTikTok) {
+        for (const guild of client.guilds.cache.values()) {
+          const embedLive = embedSimples(0x000000, '🔴 Golem_Sinistro ta AO VIVO no TikTok!',
+            'Corre pra live: https://www.tiktok.com/@golem_sinistrotwitch/live\nConvite do servidor: https://discord.gg/Ju4mTxDAFh');
+          const canal = canalPorNome(guild, /notifica/);
+          if (canal) canal.send({ embeds: [embedLive] }).catch(() => {});
+          const anuncios = canalPorNome(guild, /anuncios/);
+          if (anuncios) anuncios.send({ content: '@everyone 🔴 **LIVE NO TIKTOK COMECOU!**', embeds: [embedLive] }).catch(() => {});
+        }
+      }
+      estavaAoVivoTikTok = aoVivo;
+    } catch (e) { /* tenta de novo depois */ }
+  }, 3 * 60 * 1000);
+}
+
+// Memes automaticos no canal de memes (pedido do Pedro)
+async function postarMeme(canal) {
+  try {
+    const r = await fetch('https://meme-api.com/gimme/memesbrasil+MemesBR+eu_nvr');
+    const d = await r.json();
+    if (!d || !d.url || d.nsfw) return false;
+    const embed = embedSimples(0xf39c12, '😂 ' + (d.title || 'Meme do dia').slice(0, 200), 'Fonte: r/' + (d.subreddit || 'memes'));
+    embed.setImage(d.url);
+    await canal.send({ embeds: [embed] });
+    return true;
+  } catch (e) { console.error('[MEME]', e.message); return false; }
+}
+if (!SO_PC) {
+  const memePath = path.join(__dirname, 'ultimo-meme.txt');
+  try { ultimoMemeAtual = fs.readFileSync(memePath, 'utf8').trim(); } catch (e) {}
+  setInterval(async () => {
+    if (!instanciaAtiva) return;
+    const agora = new Date();
+    const hoje = agora.toISOString().slice(0, 10);
+    const chave = hoje + '-' + agora.getHours();
+    if (agora.getHours() >= 6 && agora.getHours() <= 22 && agora.getHours() % 2 === 0 && ultimoMemeAtual !== chave) {
+      ultimoMemeAtual = chave;
+      try { fs.writeFileSync(memePath, chave); } catch (e) {}
+      agendarSyncEstado();
+      for (const guild of client.guilds.cache.values()) {
+        const canal = canalPorNome(guild, /memes/);
+        if (canal) await postarMeme(canal);
+      }
+    }
+  }, 60 * 1000);
+}
+
+// XP: 10-20 por mensagem, cooldown de 1 min por pessoa
+const xpPath = path.join(__dirname, 'xp.json');
+let xpDados = {};
+try { xpDados = JSON.parse(fs.readFileSync(xpPath, 'utf8')); } catch (e) { xpDados = {}; }
+const xpCooldown = new Map();
+function nivelDe(xp) { return Math.floor(Math.sqrt(xp / 100)) + 1; }
+function registrarXp(message) {
+  if (SO_PC || message.author.bot) return;
+  const agora = Date.now();
+  if (agora - (xpCooldown.get(message.author.id) || 0) < 60000) return;
+  xpCooldown.set(message.author.id, agora);
+  const id = message.author.id;
+  const antes = nivelDe(xpDados[id] ? xpDados[id].xp : 0);
+  if (!xpDados[id]) xpDados[id] = { xp: 0, nome: message.author.username };
+  xpDados[id].xp += 10 + Math.floor(Math.random() * 11);
+  xpDados[id].nome = message.author.username;
+  try { fs.writeFileSync(xpPath, JSON.stringify(xpDados)); } catch (e) {}
+  agendarSyncEstado();
+  const depois = nivelDe(xpDados[id].xp);
+  if (depois > antes) {
+    message.channel.send('🎉 <@' + id + '> subiu pro **nivel ' + depois + '**!').catch(() => {});
+  }
+}
+
+// Botoes embaixo do "Tocando agora": pausar/continuar, proxima, parar, fila
+function botoesMusica(session) {
+  return [
+    new ActionRowBuilder().addComponents(
+      new ButtonBuilder().setCustomId('mus_pausar').setLabel('Pausar').setEmoji('⏸️').setStyle(ButtonStyle.Secondary),
+      new ButtonBuilder().setCustomId('mus_continuar').setLabel('Continuar').setEmoji('▶️').setStyle(ButtonStyle.Success),
+      new ButtonBuilder().setCustomId('mus_pular').setLabel('Proxima').setEmoji('⏭️').setStyle(ButtonStyle.Primary),
+      new ButtonBuilder().setCustomId('mus_parar').setLabel('Parar').setEmoji('⏹️').setStyle(ButtonStyle.Danger),
+    ),
+    new ActionRowBuilder().addComponents(
+      new ButtonBuilder().setCustomId('mus_fila').setLabel('Fila — ver e escolher').setEmoji('📜').setStyle(ButtonStyle.Success),
+      new ButtonBuilder().setCustomId('mus_auto').setLabel(session && session.autoplay === false ? 'Automatico: DESLIGADO' : 'Automatico: LIGADO').setEmoji('🤖').setStyle(session && session.autoplay === false ? ButtonStyle.Secondary : ButtonStyle.Primary),
+    ),
+  ];
+}
+
+function menuMusica() {
+  return new ActionRowBuilder().addComponents(
+    new StringSelectMenuBuilder()
+      .setCustomId('mus_menu')
+      .setPlaceholder('☰ Menu do Golem — escolhe uma opcao')
+      .addOptions(
+        { label: 'Embaralhar a fila', value: 'embaralhar', emoji: '🔀', description: 'Mistura a ordem das proximas musicas' },
+        { label: 'Limpar a fila', value: 'limpar', emoji: '🧹', description: 'Apaga as proximas, mantem a atual' },
+        { label: 'Ver a playlist', value: 'playlist', emoji: '🎧', description: 'Mostra a escala e a lista completa' },
+        { label: 'Ranking do servidor', value: 'ranking', emoji: '🏆', description: 'Quem tem mais XP' },
+        { label: 'Regras do servidor', value: 'regras', emoji: '📜', description: 'As 12 regras e os castigos' },
+        { label: 'Promocoes de jogos', value: 'promocoes', emoji: '🎮', description: 'Ofertas e jogos gratis de hoje' },
+        { label: 'Ajuda / comandos', value: 'ajuda', emoji: '❓', description: 'O que da pra pedir pro Golem' },
+      ),
+  );
+}
+
+function menuNumeros(session, numeroAtual) {
+  return new ActionRowBuilder().addComponents(
+    new StringSelectMenuBuilder()
+      .setCustomId('mus_numero')
+      .setPlaceholder('🎯 Tocar agora: escolhe o numero')
+      .addOptions(session.queue.slice(0, 25).map((t, i) => ({
+        label: (numeroAtual + 1 + i) + '. ' + t.title.replace(/[|*_`~]/g, '').slice(0, 90),
+        value: String(numeroAtual + 1 + i),
+      }))),
+  );
+}
+
+client.on('interactionCreate', async (interaction) => {
+  if (!instanciaAtiva) {
+    // v67 reserva: responde so pra nao dar erro no Discord, sem executar
+    try { if (interaction.isRepliable && interaction.isRepliable()) await interaction.reply({ content: 'To de reserva nesse PC, outro Golem ta no comando agora.', ephemeral: true }); } catch (e) {}
+    return;
+  }
+  if (interaction.isChatInputCommand()) {
+    const cmd = interaction.commandName;
+    const texto = cmd === 'tocar' ? 'tocar ' + interaction.options.getString('musica') : cmd;
+    await interaction.deferReply().catch(() => {});
+    const falsa = {
+      author: interaction.user, member: interaction.member, guild: interaction.guild,
+      channel: interaction.channel, content: texto, attachments: new Map(),
+      mentions: { has: () => false }, delete: async () => {},
+      reply: async (payload) => {
+        const p = typeof payload === 'string' ? { content: payload } : payload;
+        await interaction.editReply(p).catch(() => {});
+        return { edit: async (p2) => interaction.editReply(typeof p2 === 'string' ? { content: p2 } : p2).catch(() => {}), delete: async () => {} };
+      },
+    };
+    client.emit('messageCreate', falsa);
+    return;
+  }
+  if (interaction.isStringSelectMenu() && interaction.customId === 'mus_numero') {
+    const session = sessions.get(interaction.guild.id);
+    const chefe = ehChefe({ guild: interaction.guild, author: interaction.user, member: interaction.member });
+    if (!session || !session.queue.length) return interaction.reply({ content: 'A fila ta vazia.', ephemeral: true });
+    const alvo = parseInt(interaction.values[0], 10);
+    const numeroAtual = (session.tocadas || 0) + 1;
+    const idx = alvo - numeroAtual - 1;
+    if (idx < 0 || idx >= session.queue.length) return interaction.reply({ content: 'Essa ja tocou ou saiu da lista. Manda `ver a playlist` de novo.', ephemeral: true });
+    const faixa = session.queue.splice(idx, 1)[0];
+    session.queue.unshift(faixa);
+    if (session.current) {
+      const podePular = !session.current.pedidoPor || session.current.pedidoPor === interaction.user.id || chefe;
+      if (!podePular) {
+        saveQueueState(interaction.guild.id);
+        return interaction.reply({ content: '⭐ **' + faixa.title + '** foi pra frente e toca assim que a atual acabar.', ephemeral: true });
+      }
+      session.queue.splice(1, 0, session.current);
+      saveQueueState(interaction.guild.id);
+      session.player.stop();
+      return interaction.reply({ content: '⭐ Tocando agora: **' + faixa.title + '**. A anterior volta como proxima.', ephemeral: true });
+    }
+    saveQueueState(interaction.guild.id);
+    playNext(interaction.guild.id);
+    return interaction.reply({ content: '⭐ Tocando: **' + faixa.title + '**', ephemeral: true });
+  }
+  if (interaction.isStringSelectMenu() && interaction.customId === 'mus_menu') {
+    const escolha = interaction.values[0];
+    const session = sessions.get(interaction.guild.id);
+    const chefe = ehChefe({ guild: interaction.guild, author: interaction.user, member: interaction.member });
+    try {
+      if (escolha === 'embaralhar' || escolha === 'limpar') {
+        if (!chefe) return interaction.reply({ content: 'Isso ai so o Pedrao_PH ou o Golem_Sinistro mexe.', ephemeral: true });
+        if (!session || !session.queue.length) return interaction.reply({ content: 'A fila ta vazia.', ephemeral: true });
+        if (escolha === 'embaralhar') {
+          for (let i = session.queue.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [session.queue[i], session.queue[j]] = [session.queue[j], session.queue[i]]; }
+          saveQueueState(interaction.guild.id);
+          return interaction.reply({ content: '🔀 Fila embaralhada! ' + session.queue.length + ' musicas em ordem nova.', ephemeral: true });
+        }
+        const qtd = session.queue.length;
+        session.queue = [];
+        saveQueueState(interaction.guild.id);
+        return interaction.reply({ content: '🧹 Limpei ' + qtd + ' musicas da fila. A atual continua.', ephemeral: true });
+      }
+      if (escolha === 'playlist') {
+        if (!session || !session.current) return interaction.reply({ content: 'Nao tem nada tocando.', ephemeral: true });
+        const numero = (session.tocadas || 0) + 1;
+        const linhas = ['▶️ **' + numero + '. ' + session.current.title.replace(/[|*_`~]/g, '') + '**'];
+        session.queue.slice(0, 20).forEach((t, i) => linhas.push('`' + (numero + 1 + i) + '.` ' + t.title.replace(/[|*_`~]/g, '').slice(0, 70)));
+        return interaction.reply({ content: linhas.join('\n').slice(0, 1900), ephemeral: true });
+      }
+      if (escolha === 'ranking') {
+        const lista = Object.entries(xpDados).sort((a, b) => b[1].xp - a[1].xp).slice(0, 10);
+        if (!lista.length) return interaction.reply({ content: 'Ninguem tem XP ainda.', ephemeral: true });
+        return interaction.reply({ content: '🏆 **Ranking**\n' + lista.map(([, d], i) => (i + 1) + '. **' + d.nome + '** — nivel ' + nivelDe(d.xp) + ' (' + d.xp + ' XP)').join('\n'), ephemeral: true });
+      }
+      if (escolha === 'regras') {
+        return interaction.reply({ embeds: [embedSimples(COR.regras, '📜 Regras do servidor', REGRAS_SERVIDOR.join('\n'))], ephemeral: true });
+      }
+      if (escolha === 'promocoes') {
+        await interaction.deferReply({ ephemeral: true });
+        const msg = await buildPromoMessage();
+        return interaction.editReply(msg ? msg.slice(0, 1900) : 'Nao achei promocao boa agora. Tenta mais tarde.');
+      }
+      if (escolha === 'ajuda') {
+        return interaction.reply({ content: '🎵 **Musica:** `tocar <nome/link>`, `cola uma playlist de <artista>`, `ver a playlist`, `tira a numero X`, `da preferencia pra X`, `pular`, `pausar`, `parar`\n🎮 **Servidor:** `regras`, `ranking`, `promocoes`, `enquete Pergunta? | opcao 1 | opcao 2`\n💬 **Conversa:** me chama pelo nome ou marca @Golem.\nSo quem pediu a musica pode pular/pausar/parar ela.', ephemeral: true });
+      }
+    } catch (e) { console.error('[MENU]', e.message); }
+    return;
+  }
+  if (!interaction.isButton() || !interaction.customId.startsWith('mus_')) return;
+  const session = sessions.get(interaction.guild.id);
+  const chefe = ehChefe({ guild: interaction.guild, author: interaction.user, member: interaction.member });
+  const dono = !session || !session.current || !session.current.pedidoPor || session.current.pedidoPor === interaction.user.id || chefe;
+  try {
+    if (interaction.customId === 'mus_auto') {
+      if (!session) return interaction.reply({ content: 'Nao tem sessao de musica agora.', ephemeral: true });
+      session.autoplay = session.autoplay === false ? true : false;
+      if (session.autoplay && !session.current && !session.queue.length) playNext(interaction.guild.id);
+      return interaction.reply({ content: session.autoplay ? '🤖 Modo automatico **LIGADO**: acabou a fila de voces, eu busco musica no hype sozinho.' : '🤖 Modo automatico **DESLIGADO**: so toca o que voces pedirem.', ephemeral: true });
+    }
+    if (interaction.customId === 'mus_fila' || interaction.customId.startsWith('mus_pagina_')) {
+      if (!session || !session.current) return interaction.reply({ content: 'Nao tem nada tocando.', ephemeral: true });
+      const pagina = interaction.customId.startsWith('mus_pagina_') ? parseInt(interaction.customId.replace('mus_pagina_', ''), 10) : 0;
+      const inicio = pagina * 4;
+      const fatia = session.queue.slice(inicio, inicio + 4);
+      // Cada musica da lista E o botao: clica nela e toca
+      const botoes = fatia.map((t, i) => new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId('mus_num_' + (inicio + i + 1))
+          .setLabel(((inicio + i + 1) + '. ' + t.title.replace(/[|*_`~]/g, '')).slice(0, 48))
+          .setStyle(ButtonStyle.Secondary),
+        new ButtonBuilder().setCustomId('mus_del_' + (inicio + i + 1))
+          .setLabel('🗑️').setStyle(ButtonStyle.Danger)
+      ));
+      {
+        const nav = new ActionRowBuilder();
+        nav.addComponents(new ButtonBuilder().setCustomId('mus_fechar').setLabel('✖ Fechar').setStyle(ButtonStyle.Danger));
+        if (pagina > 0) nav.addComponents(new ButtonBuilder().setCustomId('mus_pagina_' + (pagina - 1)).setLabel('◀ ' + ((pagina - 1) * 4 + 1) + '-' + (pagina * 4)).setStyle(ButtonStyle.Primary));
+        if (inicio + 4 < session.queue.length) nav.addComponents(new ButtonBuilder().setCustomId('mus_pagina_' + (pagina + 1)).setLabel((inicio + 5) + '-' + Math.min(inicio + 8, session.queue.length) + ' ▶').setStyle(ButtonStyle.Primary));
+        botoes.push(nav);
+      }
+      const conteudo = '🎵 Tocando: **' + session.current.title + '**' + (fatia.length ? '\n👇 Clica na musica pra tocar agora:' : '\nFila vazia depois dessa.');
+      if (interaction.customId.startsWith('mus_pagina_')) return interaction.update({ content: conteudo, components: botoes });
+      return interaction.reply({ content: conteudo, components: botoes, ephemeral: true });
+    }
+    if (interaction.customId === 'mus_fechar') {
+      return interaction.update({ content: 'Fila fechada. 🎵', components: [] });
+    }
+    if (interaction.customId.startsWith('mus_del_')) {
+      if (!session || !session.queue.length) return interaction.reply({ content: 'A fila ta vazia.', ephemeral: true });
+      const idx = parseInt(interaction.customId.replace('mus_del_', ''), 10) - 1;
+      if (idx < 0 || idx >= session.queue.length) return interaction.reply({ content: 'Essa ja saiu da lista. Abre a fila de novo.', ephemeral: true });
+      const faixa = session.queue[idx];
+      if (faixa.pedidoPor && faixa.pedidoPor !== interaction.user.id && !chefe) {
+        return interaction.reply({ content: 'Essa foi pedida por **' + (faixa.pedidoPorNome || 'outra pessoa') + '**. So quem pediu pode tirar.', ephemeral: true });
+      }
+      session.queue.splice(idx, 1);
+      saveQueueState(interaction.guild.id);
+      return interaction.reply({ content: '🗑️ Tirei da fila: **' + faixa.title + '**', ephemeral: true });
+    }
+    if (interaction.customId.startsWith('mus_num_')) {
+      if (!session || !session.queue.length) return interaction.reply({ content: 'A fila ta vazia.', ephemeral: true });
+      const idx = parseInt(interaction.customId.replace('mus_num_', ''), 10) - 1;
+      if (idx < 0 || idx >= session.queue.length) return interaction.reply({ content: 'Essa ja tocou ou saiu da lista. Abre a fila de novo.', ephemeral: true });
+      const faixa = session.queue.splice(idx, 1)[0];
+      session.queue.unshift(faixa);
+      if (session.current && !dono) {
+        saveQueueState(interaction.guild.id);
+        return interaction.reply({ content: '⭐ **' + faixa.title + '** foi pra frente e toca assim que a atual acabar.', ephemeral: true });
+      }
+      if (session.current) { session.queue.splice(1, 0, session.current); saveQueueState(interaction.guild.id); session.player.stop(); }
+      else { saveQueueState(interaction.guild.id); playNext(interaction.guild.id); }
+      return interaction.reply({ content: '⭐ Tocando agora: **' + faixa.title + '**. A anterior volta como proxima.', ephemeral: true });
+    }
+    if (!session || !session.current) return interaction.reply({ content: 'Nao tem musica tocando.', ephemeral: true });
+    if (!dono) return interaction.reply({ content: 'Essa musica foi pedida por **' + (session.current.pedidoPorNome || 'outra pessoa') + '**. So quem pediu mexe nos botoes.', ephemeral: true });
+    if (interaction.customId === 'mus_pausar') { session.player.pause(); if (session.currentStart) { session.currentOffset = (session.currentOffset || 0) + (Date.now() - session.currentStart) / 1000; session.currentStart = null; } return interaction.reply({ content: '⏸️ Pausado.', ephemeral: true }); }
+    if (interaction.customId === 'mus_continuar') { session.player.unpause(); session.currentStart = Date.now(); return interaction.reply({ content: '▶️ Continuando.', ephemeral: true }); }
+    if (interaction.customId === 'mus_pular') { const t = session.current.title; session.player.stop(); return interaction.reply({ content: '⏭️ Pulando: **' + t + '**', ephemeral: true }); }
+    if (interaction.customId === 'mus_parar') { destroySession(interaction.guild.id); return interaction.reply({ content: '⏹️ Parei tudo e sai do canal de voz.', ephemeral: true }); }
+  } catch (e) { console.error('[BOTAO]', e.message); }
+});
+
+
+// ===== v67: revezamento (trava) + atualizacao com aviso =====
+// Trava: canal privado #golem-controle guarda um "heartbeat" do PC principal.
+// Quem liga e ve heartbeat fresco de outro PC fica de RESERVA (nao processa
+// comandos/musica). Se o heartbeat parar por >60s, o reserva assume sozinho.
+// Sem canal/permissao: fail-open (roda como principal) pra nunca ficar sem bot.
+function textoHeartbeat() {
+  return 'GOLEM-HEARTBEAT pc=' + NOME_PC + ' versao=' + VERSAO_ATUAL + ' ts=' + Date.now();
+}
+function lerHeartbeat(texto) {
+  const m = String(texto || '').match(/GOLEM-HEARTBEAT pc=(\S+) versao=(\d+) ts=(\d+)/);
+  return m ? { pc: m[1], versao: parseInt(m[2], 10), ts: parseInt(m[3], 10) } : null;
+}
+async function acharCanalControle() {
+  for (const guild of client.guilds.cache.values()) {
+    let canal = [...guild.channels.cache.values()].find((c) => c.type === 0 && normTxt(c.name).includes('golem-controle'));
+    if (!canal) {
+      try {
+        canal = await guild.channels.create({ name: 'golem-controle', topic: 'Controle interno do Golem: revezamento entre PCs. Nao mexer.' });
+        console.log('[REVEZAMENTO] Criei o canal #golem-controle em ' + guild.name);
+      } catch (e) {
+        console.error('[REVEZAMENTO] Nao consegui criar #golem-controle (sem permissao?):', e.message);
+        continue;
+      }
+    }
+    return canal;
+  }
+  return null;
+}
+async function ultimoHeartbeat() {
+  if (!canalControle) return null;
+  try {
+    const msgs = await canalControle.messages.fetch({ limit: 50 });
+    for (const m of msgs.values()) {
+      if (m.author.id !== client.user.id) continue;
+      const hb = lerHeartbeat(m.content);
+      if (hb) return { hb, msg: m };
+    }
+  } catch (e) { console.error('[REVEZAMENTO] Erro lendo heartbeat:', e.message); }
+  return null;
+}
+async function baterHeartbeat() {
+  if (!canalControle || !instanciaAtiva) return;
+  try {
+    if (msgHeartbeat) await msgHeartbeat.edit(textoHeartbeat());
+    else msgHeartbeat = await canalControle.send(textoHeartbeat());
+  } catch (e) {
+    // mensagem apagada ou sem permissao: tenta postar de novo
+    try { msgHeartbeat = await canalControle.send(textoHeartbeat()); }
+    catch (e2) { console.error('[REVEZAMENTO] Heartbeat falhou:', e2.message); }
+  }
+}
+function definirPresenca() {
+  try {
+    client.user.setPresence(instanciaAtiva
+      ? { status: 'online', activities: [{ name: 'musica no Servidor de Live | v' + VERSAO_ATUAL }] }
+      : { status: 'idle', activities: [{ name: 'reserva (' + NOME_PC + ')' }] });
+  } catch (e) {}
+}
+async function assumirComoPrincipal(motivo) {
+  if (instanciaAtiva) return; // v69: idempotente, nao reassume em loop
+  instanciaAtiva = true;
+  definirPresenca();
+  await baixarEMesclarEstado(); // v68: pega XP/fila/etc do outro PC antes de operar
+  console.log('[REVEZAMENTO] Assumi como principal (' + motivo + ').');
+  await baterHeartbeat();
+  if (canalControle && !jaAnunciouPrincipal) { jaAnunciouPrincipal = true; canalControle.send('✅ Golem v' + VERSAO_ATUAL + ' assumiu no PC **' + NOME_PC + '** (' + motivo + ').').catch(() => {}); }
+  iniciarSyncEstado();
+}
+// v71: trava de versao. Sinal = heartbeat/estado de OUTRO PC {pc, versao, ts}.
+// Versao maior vista ha <=10min: este PC (desatualizado) NAO vira principal,
+// fica de reserva e forca a atualizacao. Passou de 10min sem sinal do PC
+// mais novo: libera principal (com aviso) pra nao ficar sem bot.
+function decidirGateVersao(sinal, agora) {
+  if (!sinal || !sinal.pc || sinal.pc === NOME_PC) return { acao: 'normal' };
+  const idade = agora - (Number(sinal.ts) || 0);
+  if (Number(sinal.versao) > VERSAO_ATUAL) {
+    if (idade <= 10 * 60 * 1000) return { acao: 'reserva-desatualizado', idade };
+    return { acao: 'principal-com-aviso', idade };
+  }
+  return { acao: 'normal', idade };
+}
+// Le heartbeat E estado (GOLEM-STATE) do canal; devolve o sinal de maior
+// versao vindo de outro PC (ou null).
+async function sinalVersaoOutroPC() {
+  if (!canalControle) return null;
+  let melhor = null;
+  try {
+    const msgs = await canalControle.messages.fetch({ limit: 50 });
+    for (const m of msgs.values()) {
+      if (m.author.id !== client.user.id) continue;
+      const hb = lerHeartbeat(m.content);
+      if (hb && hb.pc !== NOME_PC && (!melhor || hb.versao > melhor.versao)) melhor = hb;
+      const ms = String(m.content || '').match(/GOLEM-STATE pc=(\S+) versao=(\d+) atualizadoEm=(\d+)/);
+      if (ms && ms[1] !== NOME_PC) {
+        const est = { pc: ms[1], versao: parseInt(ms[2], 10), ts: parseInt(ms[3], 10) };
+        if (!melhor || est.versao > melhor.versao) melhor = est;
+      }
+    }
+  } catch (e) { console.error('[REVEZAMENTO] Erro lendo sinal de versao:', e.message); }
+  return melhor;
+}
+async function iniciarRevezamento() {
+  canalControle = await acharCanalControle();
+  if (!canalControle) {
+    console.log('[REVEZAMENTO] Sem canal de controle: rodando como principal (fail-open).');
+    instanciaAtiva = true; definirPresenca();
+    iniciarSyncEstado();
+    return;
+  }
+  const ultimo = await ultimoHeartbeat();
+  const sinal = await sinalVersaoOutroPC();
+  const gate = decidirGateVersao(sinal, Date.now());
+  const agora = Date.now();
+  if (gate.acao === 'reserva-desatualizado') {
+    instanciaAtiva = false; gateDesatualizado = true;
+    atualizacaoPendente = Math.max(atualizacaoPendente, sinal.versao);
+    definirPresenca();
+    console.log('[REVEZAMENTO] PC ' + sinal.pc + ' ta na v' + sinal.versao + ' e eu na v' + VERSAO_ATUAL + ': desatualizado NAO vira principal. Reserva + atualizacao obrigatoria.');
+    verificarAtualizacao(true);
+  } else if (ultimo && ultimo.hb.pc !== NOME_PC && (agora - ultimo.hb.ts) < 60000) {
+    instanciaAtiva = false;
+    definirPresenca();
+    console.log('[REVEZAMENTO] Heartbeat fresco do PC ' + ultimo.hb.pc + ' (v' + ultimo.hb.versao + '). Fico de reserva.');
+  } else {
+    if (gate.acao === 'principal-com-aviso') {
+      atualizacaoPendente = Math.max(atualizacaoPendente, sinal.versao);
+      console.log('[REVEZAMENTO] AVISO: existe v' + sinal.versao + ' no PC ' + sinal.pc + ', mas sem sinal ha >10min. Assumo como principal pra nao ficar sem bot e forco a atualizacao.');
+      verificarAtualizacao(true);
+    }
+    await assumirComoPrincipal(ultimo ? 'heartbeat antigo/ausente' : 'primeiro a ligar');
+  }
+  // Vigia: principal bate heartbeat; reserva confere se pode assumir
+  setInterval(async () => {
+    try {
+      if (instanciaAtiva) {
+        await baterHeartbeat();
+        // v71: se outro PC mais novo apareceu, forca atualizacao (sem derrubar a musica no meio)
+        const s2 = await sinalVersaoOutroPC();
+        if (s2 && s2.versao > VERSAO_ATUAL && (Date.now() - s2.ts) < 60000) {
+          atualizacaoPendente = Math.max(atualizacaoPendente, s2.versao);
+          verificarAtualizacao(true);
+        }
+        return;
+      }
+      const u = await ultimoHeartbeat();
+      const s3 = await sinalVersaoOutroPC();
+      const g = decidirGateVersao(s3, Date.now());
+      if (g.acao === 'reserva-desatualizado') {
+        gateDesatualizado = true;
+        atualizacaoPendente = Math.max(atualizacaoPendente, s3.versao);
+        verificarAtualizacao(true); // anti-loop/backoff internos seguram o ritmo
+        return;
+      }
+      if (!u || (Date.now() - u.hb.ts) > 60000) {
+        if (g.acao === 'principal-com-aviso') console.log('[REVEZAMENTO] AVISO: v' + s3.versao + ' existe no PC ' + s3.pc + ' mas sumiu ha >10min; assumo desatualizado pra nao ficar sem bot.');
+        gateDesatualizado = false;
+        await assumirComoPrincipal('PC principal sumiu');
+        try { restoreQueue(); } catch (e) {}
+        try { dailyPromoCheck(); } catch (e) {}
+      }
+    } catch (e) { console.error('[REVEZAMENTO]', e.message); }
+  }, 20000);
+}
+
+// ===== v68: estado compartilhado entre PCs via #golem-controle =====
+// O PC principal publica um anexo estado.json numa mensagem GOLEM-STATE
+// (XP, fila, ultimo meme, promocoes, cortes postados). Quem assume baixa
+// e MESCLA com os arquivos locais (nunca apaga dado local se der erro).
+// Reserva nao escreve estado; so le ao assumir.
+function lerArquivoTexto(caminho) {
+  try { return fs.readFileSync(caminho, 'utf8').trim(); } catch (e) { return ''; }
+}
+function lerArquivoJson(caminho, padrao) {
+  try { return JSON.parse(fs.readFileSync(caminho, 'utf8')); } catch (e) { return padrao; }
+}
+function coletarEstado() {
+  // v69: NAO chama saveQueueState (mutava/agendava sync em loop);
+  // monta snapshot da fila so lendo a sessao, sem tocar nos tempos.
+  let filaSnapshot = lerArquivoJson(queueStatePath, null);
+  for (const [gid, session] of sessions.entries()) {
+    if (session && (session.current || session.queue.length)) {
+      filaSnapshot = {
+        atualizadoEm: Date.now(), guildId: gid,
+        voiceChannelId: session.voiceChannelId,
+        textChannelId: session.textChannel ? session.textChannel.id : null,
+        current: session.current,
+        posicaoSegundos: session.current ? Math.floor((session.currentOffset || 0) + (session.currentStart ? (Date.now() - session.currentStart) / 1000 : 0)) : 0,
+        queue: session.queue,
+      };
+    }
+  }
+  return {
+    versao: VERSAO_ATUAL,
+    pc: NOME_PC,
+    atualizadoEm: Date.now(),
+    xp: (typeof xpDados === 'object' && xpDados) ? xpDados : lerArquivoJson(xpPath, {}),
+    fila: filaSnapshot,
+    ultimoMeme: ultimoMemeAtual || lerArquivoTexto(path.join(__dirname, 'ultimo-meme.txt')),
+    promocoesUltimo: lerArquivoTexto(promoStatePath),
+    cortesPostados: lerArquivoJson(CORTES_POSTADOS, []),
+  };
+}
+async function acharMsgEstado() {
+  if (msgEstado) return msgEstado;
+  if (!canalControle) return null;
+  try {
+    const msgs = await canalControle.messages.fetch({ limit: 50 });
+    for (const m of msgs.values()) {
+      if (m.author.id === client.user.id && String(m.content || '').startsWith('GOLEM-STATE')) { msgEstado = m; return m; }
+    }
+  } catch (e) { console.error('[SYNC] Erro procurando GOLEM-STATE:', e.message); }
+  return null;
+}
+async function publicarEstado() {
+  if (!instanciaAtiva || !canalControle || publicandoEstado) return;
+  publicandoEstado = true;
+  try {
+    const estado = coletarEstado();
+    // v69: hash sem timestamps/posicao; igual ao ultimo = nao publica
+    const hashBase = JSON.stringify({ xp: estado.xp, filaAtual: estado.fila && estado.fila.current && estado.fila.current.url,
+      fila: estado.fila && (estado.fila.queue || []).map((t) => t.url), meme: estado.ultimoMeme,
+      promo: estado.promocoesUltimo, cortes: estado.cortesPostados });
+    const hash = require('crypto').createHash('sha1').update(hashBase).digest('hex');
+    if (hash === ultimoHashEstado) { console.log('[SYNC] Estado igual ao ultimo publicado; nao republico.'); return; }
+    const anexo = { attachment: Buffer.from(JSON.stringify(estado), 'utf8'), name: 'estado.json' };
+    const texto = 'GOLEM-STATE pc=' + NOME_PC + ' versao=' + VERSAO_ATUAL + ' atualizadoEm=' + estado.atualizadoEm;
+    const existente = await acharMsgEstado();
+    // v69: reusa a mensagem via edit quando possivel (sem send+delete)
+    if (existente) {
+      try { msgEstado = await existente.edit({ content: texto, files: [anexo] }); }
+      catch (e) { msgEstado = await canalControle.send({ content: texto, files: [anexo] }); existente.delete().catch(() => {}); }
+    } else {
+      msgEstado = await canalControle.send({ content: texto, files: [anexo] });
+    }
+    ultimoHashEstado = hash;
+    ultimoSyncEstado = Date.now();
+    console.log('[SYNC] Estado publicado no #golem-controle (XP de ' + Object.keys(estado.xp || {}).length + ' pessoas, fila ' + (estado.fila ? 'salva' : 'vazia') + ').');
+  } catch (e) { console.error('[SYNC] Nao consegui publicar estado (sigo com arquivos locais):', e.message); }
+  finally { publicandoEstado = false; }
+}
+// Mudanca importante: publica logo, mas no maximo 1x a cada 30s (throttle)
+function agendarSyncEstado() {
+  if (!instanciaAtiva || syncEstadoTimer || publicandoEstado) return;
+  const espera = Math.max(2000, 120000 - (Date.now() - ultimoSyncEstado)); // v69: throttle 2min
+  syncEstadoTimer = setTimeout(() => { syncEstadoTimer = null; publicarEstado(); }, espera);
+}
+function iniciarSyncEstado() {
+  if (syncEstadoIntervalo) return;
+  syncEstadoIntervalo = setInterval(() => { if (instanciaAtiva) publicarEstado(); }, 5 * 60 * 1000); // v69: periodico 5min
+  setTimeout(() => { if (instanciaAtiva) publicarEstado(); }, 5000); // publica o estado mesclado
+}
+function compararChaveMeme(a, b) { // 'AAAA-MM-DD-H' -> numero comparavel
+  const pa = String(a || '').split('-').map(Number);
+  const pb = String(b || '').split('-').map(Number);
+  for (let i = 0; i < 4; i++) { const d = (pa[i] || 0) - (pb[i] || 0); if (d) return d; }
+  return 0;
+}
+async function baixarEMesclarEstado() {
+  if (!canalControle) return;
+  try {
+    const msg = await acharMsgEstado();
+    if (!msg) { console.log('[SYNC] Nenhum estado sincronizado ainda; uso os arquivos locais.'); return; }
+    const anexo = msg.attachments && msg.attachments.first ? msg.attachments.first() : null;
+    if (!anexo || !anexo.url) { console.log('[SYNC] GOLEM-STATE sem anexo; ignoro.'); return; }
+    const r = await fetch(anexo.url);
+    if (!r.ok) throw new Error('HTTP ' + r.status + ' baixando estado.json');
+    const remoto = await r.json();
+    if (!remoto || typeof remoto !== 'object') throw new Error('estado.json invalido');
+    console.log('[SYNC] Estado do PC ' + (remoto.pc || '?') + ' de ' + new Date(remoto.atualizadoEm || 0).toLocaleString('pt-BR') + ': mesclando...');
+    // v69: estado do PROPRIO PC nao adota fila (era reinicio de musica no boot)
+    const doProprioPC = remoto.pc && remoto.pc === NOME_PC;
+    if (doProprioPC) console.log('[SYNC] Estado e deste mesmo PC: pulo adocao de fila.');
+    // XP: maior valor por pessoa (nunca perde XP)
+    if (remoto.xp && typeof remoto.xp === 'object') {
+      for (const [id, dados] of Object.entries(remoto.xp)) {
+        const xpRemoto = Number(dados && dados.xp) || 0;
+        if (!xpDados[id] || xpRemoto > (Number(xpDados[id].xp) || 0)) {
+          xpDados[id] = { xp: xpRemoto, nome: (dados && dados.nome) || (xpDados[id] && xpDados[id].nome) || id };
+        }
+      }
+      try { fs.writeFileSync(xpPath, JSON.stringify(xpDados)); } catch (e) {}
+    }
+    // Fila: usa a sincronizada se a local estiver vazia ou a remota for mais nova
+    const filaLocal = lerArquivoJson(queueStatePath, null);
+    let tsLocal = 0;
+    if (filaLocal) {
+      tsLocal = Number(filaLocal.atualizadoEm) || 0;
+      if (!tsLocal) { try { tsLocal = fs.statSync(queueStatePath).mtimeMs; } catch (e) {} }
+    }
+    const tsRemoto = Number((remoto.fila && remoto.fila.atualizadoEm) || remoto.atualizadoEm) || 0;
+    // v71: estado de versao MAIOR: XP mescla (seguro), fila NAO adota
+    // (formato pode ter mudado) e forca a atualizacao obrigatoria.
+    const remotoMaisNovo = Number(remoto.versao) > VERSAO_ATUAL;
+    if (remotoMaisNovo) {
+      atualizacaoPendente = Math.max(atualizacaoPendente, Number(remoto.versao));
+      console.log('[SYNC] Estado veio da v' + remoto.versao + ' (eu: v' + VERSAO_ATUAL + '): mesclo XP, pulo a fila e forco atualizacao.');
+      verificarAtualizacao(true);
+    }
+    if (!doProprioPC && !remotoMaisNovo && tsRemoto > tsLocal) {
+      if (remoto.fila && remoto.fila.guildId) {
+        try { fs.writeFileSync(queueStatePath, JSON.stringify(remoto.fila)); } catch (e) {}
+        console.log('[SYNC] Fila sincronizada adotada (musica atual: ' + ((remoto.fila.current && remoto.fila.current.title) || 'nenhuma') + ', ' + ((remoto.fila.queue || []).length) + ' na fila).');
+      } else if (filaLocal) {
+        try { fs.unlinkSync(queueStatePath); } catch (e) {}
+        console.log('[SYNC] Fila estava vazia no outro PC (mais nova); limpei a local pra nao ressuscitar musica parada.');
+      }
+    }
+    // Cortes postados: uniao das duas listas
+    if (Array.isArray(remoto.cortesPostados)) {
+      const local = lerArquivoJson(CORTES_POSTADOS, []);
+      const uniao = [...new Set([...(Array.isArray(local) ? local : []), ...remoto.cortesPostados])];
+      try { fs.writeFileSync(CORTES_POSTADOS, JSON.stringify(uniao)); } catch (e) {}
+    }
+    // Ultimo meme / promocoes: fica o mais recente (evita postar de novo)
+    const memeLocal = ultimoMemeAtual || lerArquivoTexto(path.join(__dirname, 'ultimo-meme.txt'));
+    if (remoto.ultimoMeme && compararChaveMeme(remoto.ultimoMeme, memeLocal) > 0) {
+      ultimoMemeAtual = remoto.ultimoMeme;
+      try { fs.writeFileSync(path.join(__dirname, 'ultimo-meme.txt'), remoto.ultimoMeme); } catch (e) {}
+    }
+    const promoLocal = lerArquivoTexto(promoStatePath);
+    if (remoto.promocoesUltimo && String(remoto.promocoesUltimo) > promoLocal) {
+      try { fs.writeFileSync(promoStatePath, String(remoto.promocoesUltimo)); } catch (e) {}
+    }
+    console.log('[SYNC] Mescla pronta. Arquivos locais continuam como backup.');
+  } catch (e) {
+    console.error('[SYNC] Nao consegui baixar/mesclar estado (sigo com arquivos locais, nada apagado):', e.message);
+  }
+}
+
+// --- Atualizacao OBRIGATORIA (v71, ordem do Pedro): achou versao nova,
+// baixa, valida, substitui e reinicia sozinho. Sem Sim/Nao: versao velha
+// rodando junto = conflito. Aviso no PC e so informativo, nao trava nada.
+function validarCodigoAtualizacao(codigo, versaoAlvo) {
+  if (!codigo || codigo.length <= 10000) return { ok: false, motivo: 'arquivo pequeno demais (' + (codigo ? codigo.length : 0) + ' bytes)' };
+  const m = String(codigo).match(/const VERSAO_ATUAL = (\d+);/);
+  if (!m) return { ok: false, motivo: 'sem marcador VERSAO_ATUAL' };
+  if (parseInt(m[1], 10) !== Number(versaoAlvo)) return { ok: false, motivo: 'VERSAO_ATUAL do arquivo (v' + m[1] + ') != manifesto (v' + versaoAlvo + ')' };
+  return { ok: true };
+}
+function proximoBackoffMs(falhas) { // 5min, 15min, 1h, 1h...
+  const tabela = [5 * 60 * 1000, 15 * 60 * 1000, 60 * 60 * 1000];
+  return tabela[Math.min(Math.max(falhas, 1) - 1, tabela.length - 1)];
+}
+function agendarRetryAtualizacao() {
+  if (timerRetryAtualizacao) return;
+  const espera = proximoBackoffMs(falhasAtualizacao);
+  console.log('[ATUALIZACAO] Nova tentativa em ' + Math.round(espera / 60000) + 'min (falha ' + falhasAtualizacao + ').');
+  timerRetryAtualizacao = setTimeout(() => { timerRetryAtualizacao = null; verificarAtualizacao(true); }, espera);
+  if (timerRetryAtualizacao.unref) timerRetryAtualizacao.unref();
+}
+async function verificarAtualizacao(forcar) {
+  if (checandoAtualizacao) return atualizacaoPendente > VERSAO_ATUAL;
+  // v71: em backoff, gate/vigia nao martelam o manifesto (so comando manual fura)
+  if (timerRetryAtualizacao && forcar !== 'manual') return atualizacaoPendente > VERSAO_ATUAL;
+  if (forcar === true && ultimaChecagemAtualizacao && Date.now() - ultimaChecagemAtualizacao < 60000) return atualizacaoPendente > VERSAO_ATUAL;
+  // v71: checagem periodica a cada 30min; forcar (comando/gate) passa,
+  // mas o anti-loop de tentativas e o backoff seguram repeticao.
+  if (!forcar && ultimaChecagemAtualizacao && Date.now() - ultimaChecagemAtualizacao < 30 * 60 * 1000) return false;
+  ultimaChecagemAtualizacao = Date.now();
+  checandoAtualizacao = true;
+  try {
+    const r = await fetch(URL_ATUALIZACAO, { headers: { 'Cache-Control': 'no-cache' } });
+    if (!r.ok) throw new Error('HTTP ' + r.status + ' no manifesto');
+    const man = await r.json();
+    const nova = parseInt(man.versao, 10);
+    if (!nova || nova <= VERSAO_ATUAL || !man.url) {
+      falhasAtualizacao = 0;
+      console.log('[ATUALIZACAO] Ja estou na v' + VERSAO_ATUAL + ' (manifesto: v' + (man.versao || '?') + ').');
+      return false;
+    }
+    atualizacaoPendente = Math.max(atualizacaoPendente, nova);
+    console.log('[ATUALIZACAO] Versao nova OBRIGATORIA: v' + nova + ' (atual v' + VERSAO_ATUAL + '). ' + (man.notas || ''));
+    if ((tentativasAtualizacao[nova] || 0) >= 3) {
+      console.error('[ATUALIZACAO] Anti-loop: ja tentei atualizar pra v' + nova + ' 3x neste processo. Paro de tentar ate reiniciar na mao.');
+      return true;
+    }
+    if (atualizacaoAvisada !== nova) {
+      atualizacaoAvisada = nova;
+      for (const guild of client.guilds.cache.values()) {
+        const canal = canalControle || canalPorNome(guild, /so-para-adm|so para adm/) || canalPorNome(guild, /anuncios/);
+        if (canal) {
+          canal.send('⬆️ **Atualizando o Golem pra v' + nova + '** (esse PC, ' + NOME_PC + ', tava na v' + VERSAO_ATUAL + '). Atualizacao obrigatoria pra nao dar conflito de versao — ja volto.' + (man.notas ? ' ' + man.notas : '')).catch(() => {});
+          break;
+        }
+      }
+      avisarAtualizando(nova);
+    }
+    tentativasAtualizacao[nova] = (tentativasAtualizacao[nova] || 0) + 1;
+    await aplicarAtualizacao(man); // sucesso = reinicia o processo
+    return true;
+  } catch (e) {
+    falhasAtualizacao++;
+    console.error('[ATUALIZACAO] Nao consegui atualizar (sigo na v' + VERSAO_ATUAL + '):', e.message);
+    agendarRetryAtualizacao();
+    return atualizacaoPendente > VERSAO_ATUAL;
+  } finally { checandoAtualizacao = false; }
+}
+function avisarAtualizando(nova) {
+  // Popup informativo, NAO bloqueante: processo separado, sem esperar clique.
+  if (process.platform !== 'win32') return;
+  try {
+    const texto = ('Atualizando o Golem pra v' + nova + '... ele reinicia sozinho em segundos.').replace(/'/g, "''");
+    const ps = "Add-Type -AssemblyName System.Windows.Forms; " +
+      "[System.Windows.Forms.MessageBox]::Show('" + texto + "', 'Golem - atualizacao obrigatoria', 'OK', 'Information') | Out-Null";
+    const p = spawn('powershell', ['-NoProfile', '-Command', ps], { detached: true, stdio: 'ignore', windowsHide: false });
+    p.unref();
+  } catch (e) {}
+}
+async function aplicarAtualizacao(man) {
+  console.log('[ATUALIZACAO] Baixando v' + man.versao + ' de ' + man.url);
+  const r = await fetch(man.url);
+  if (!r.ok) throw new Error('HTTP ' + r.status + ' baixando o codigo');
+  const codigo = await r.text();
+  const v = validarCodigoAtualizacao(codigo, man.versao);
+  if (!v.ok) throw new Error('codigo baixado rejeitado (anti-loop, nao reinicio): ' + v.motivo);
+  const atual = path.join(__dirname, 'index.js');
+  if (fs.existsSync(atual)) fs.copyFileSync(atual, path.join(__dirname, 'index-anterior.js'));
+  // Grava tambem index-v<N>.txt: o lancador/reiniciar pega a maior versao,
+  // entao sem isso ele voltaria pra versao velha (downgrade).
+  fs.writeFileSync(path.join(__dirname, 'index-v' + man.versao + '.txt'), codigo);
+  fs.writeFileSync(path.join(__dirname, 'index-novo.js'), codigo);
+  fs.renameSync(path.join(__dirname, 'index-novo.js'), atual);
+  console.log('[ATUALIZACAO] Atualizado pra v' + man.versao + '. Reiniciando...');
+  const novo = spawn(process.execPath, [atual], { detached: true, stdio: 'ignore', cwd: __dirname, windowsHide: true });
+  novo.unref();
+  setTimeout(() => process.exit(0), 500);
+}
+
+client.login(TOKEN).catch((err) => {
+  console.error('[ERRO LOGIN] Nao foi possivel autenticar o bot:', err.message);
+  process.exit(1);
+});
