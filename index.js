@@ -76,7 +76,7 @@ const SO_NUVEM = MODO === 'nuvem';
 const SO_PC = MODO === 'pc';
 
 // ===== v67: versao, atualizacao com aviso e revezamento entre PCs =====
-const VERSAO_ATUAL = 74;
+const VERSAO_ATUAL = 75;
 // TROCAR se o repositorio mudar: manifesto publico {versao, url, notas}
 const URL_ATUALIZACAO = process.env.GOLEM_URL_ATUALIZACAO || 'https://raw.githubusercontent.com/Phadc5/golem-bot/main/versao.json';
 const NOME_PC = require('os').hostname();
@@ -1133,6 +1133,7 @@ function planoOrganizacao(canais) {
   }
   return plano;
 }
+
 // Impulsionador (boost) ganha 4x XP. Aceita member do discord.js ou objeto simples.
 function multiplicadorXp(member) {
   if (!member) return 1;
@@ -1553,8 +1554,196 @@ function intentsSemPresenca(bitfield, bitPresenca) {
   return Number(bitfield) & ~Number(bitPresenca);
 }
 // ===== v74-funcoes-puras-fim =====
-
 // ===== v72-funcoes-puras-fim =====
+// ===== v75: anti-duplicacao + canal de controle privado =====
+// CAUSA RAIZ do bug ao vivo (4x golem-controle, 6x chat-impulsionadores):
+// canalPorNome/acharCanalControle buscavam com normTxt(), que troca '-' por
+// ' ' — "chat-impulsionadores" virava "chat impulsionadores" e o regex com
+// hifen NUNCA casava; idem includes('golem-controle'). Resultado: toda
+// execucao/boot achava que nao existia e criava outro. v75 busca sempre por
+// nomeLimpoCanal (mantem hifen), busca fresca na API antes de criar, guarda
+// IDs em canais.json e serializa criacoes com trava.
+const canaisRegistroPath = path.join(__dirname, 'canais.json');
+let canaisRegistro = {};
+try { canaisRegistro = JSON.parse(fs.readFileSync(canaisRegistroPath, 'utf8')) || {}; } catch (e) { canaisRegistro = {}; }
+function registrarCanal(chave, id) {
+  if (!chave || !id || canaisRegistro[chave] === id) return;
+  canaisRegistro[chave] = id;
+  try { fs.writeFileSync(canaisRegistroPath, JSON.stringify(canaisRegistro, null, 2)); } catch (e) {}
+}
+async function snapshotGuild(guild) {
+  try { await guild.channels.fetch(); } catch (e) {}
+  try { await guild.roles.fetch(); } catch (e) {}
+}
+let travaCriacaoFila = Promise.resolve();
+let travaCriacaoProfundidade = 0;
+function comTravaCriacao(fn) {
+  if (travaCriacaoProfundidade > 0) return fn(); // reentrante: ja estamos dentro
+  const exec = async () => { travaCriacaoProfundidade++; try { return await fn(); } finally { travaCriacaoProfundidade--; } };
+  const resultado = travaCriacaoFila.then(exec, exec);
+  travaCriacaoFila = resultado.catch(() => {});
+  return resultado;
+}
+// Acha canal gerenciado: 1) ID registrado, 2) nome normalizado exato.
+function acharCanalGerenciado(guild, chave, tipo) {
+  const t = tipo === undefined ? 0 : tipo;
+  const idReg = canaisRegistro[chave];
+  if (idReg) {
+    const c = guild.channels.cache.get(idReg);
+    if (c && c.type === t) return c;
+  }
+  const achado = [...guild.channels.cache.values()]
+    .filter((c) => c.type === t && nomeLimpoCanal(c.name) === chave)
+    .sort((a, b) => (a.createdTimestamp || 0) - (b.createdTimestamp || 0))[0] || null;
+  if (achado) registrarCanal(chave, achado.id);
+  return achado;
+}
+// Plano puro de permissoes privadas. tipo: 'controle' | 'impulsionadores'
+function planoPermissoesPrivado(tipo, ids) {
+  const plano = [{ id: ids.everyone, tipoAlvo: 'cargo', allow: [], deny: ['ViewChannel'] }];
+  if (ids.bot) plano.push({ id: ids.bot, tipoAlvo: 'membro', allow: ['ViewChannel', 'SendMessages', 'ManageMessages'], deny: [] });
+  if (tipo === 'controle') {
+    // Pedro: SO ele e o dono do servidor veem. Nada de cargo de equipe.
+    for (const id of (ids.pessoas || [])) {
+      if (id && id !== ids.bot) plano.push({ id, tipoAlvo: 'membro', allow: ['ViewChannel'], deny: [] });
+    }
+  } else {
+    for (const id of (ids.cargos || [])) {
+      if (id) plano.push({ id, tipoAlvo: 'cargo', allow: ['ViewChannel'], deny: [] });
+    }
+  }
+  return plano;
+}
+function overwritesDoPlano(plano) {
+  return plano.map((o) => ({
+    id: o.id,
+    allow: o.allow.map((n) => PermissionFlagsBits[n]),
+    deny: o.deny.map((n) => PermissionFlagsBits[n]),
+  }));
+}
+// Escolha pura de qual duplicado manter: heartbeat > mais mensagens > mais antigo.
+function escolherCanalManter(lista) {
+  return [...(lista || [])].sort((a, b) =>
+    (b.temHeartbeat ? 1 : 0) - (a.temHeartbeat ? 1 : 0) ||
+    (b.qtdMensagens || 0) - (a.qtdMensagens || 0) ||
+    (a.createdTimestamp || 0) - (b.createdTimestamp || 0))[0] || null;
+}
+const CANAIS_GERENCIADOS_V75 = ['golem-controle', 'chat-impulsionadores', 'impulsos',
+  'status-da-galera', 'regras-e-boas-vindas', 'anuncios', 'informacoes',
+  'apresente-se', 'memes-e-clips', 'sugestoes', 'comandos-do-golem', 'suporte', 'duvidas'];
+async function idsControlePrivado(guild) {
+  const pessoas = new Set();
+  if (guild.ownerId) pessoas.add(guild.ownerId); // Golem_Sinistro (dono)
+  let pedro = [...guild.members.cache.values()].find((m) =>
+    m.user && m.user.username === 'pedrohenriquealmeidadacruz7541');
+  if (!pedro) {
+    try {
+      const achados = await guild.members.fetch({ query: 'pedrohenriquealmeidadacruz7541', limit: 5 });
+      pedro = [...achados.values()].find((m) => m.user.username === 'pedrohenriquealmeidadacruz7541');
+    } catch (e) {}
+  }
+  if (pedro) pessoas.add(pedro.id);
+  return [...pessoas];
+}
+// Deixa #golem-controle privado (so Pedro + dono + bot) e na categoria EQUIPE.
+async function privatizarCanalControle(guild, canal) {
+  if (!guild || !canal) return;
+  try {
+    const pessoas = await idsControlePrivado(guild);
+    const plano = planoPermissoesPrivado('controle',
+      { everyone: guild.roles.everyone.id, bot: client.user && client.user.id, pessoas });
+    await canal.permissionOverwrites.set(overwritesDoPlano(plano),
+      'Golem-controle privado: so Pedro e o dono');
+    const catEquipe = [...guild.channels.cache.values()].find((c) => c.type === 4 &&
+      CATEGORIAS_V72[7].sinonimos.includes(nomeLimpoCanal(c.name)));
+    if (catEquipe && canal.parentId !== catEquipe.id) {
+      await canal.setParent(catEquipe.id, { lockPermissions: false }).catch(() => {});
+      // setParent pode sincronizar; reaplica as permissoes por garantia
+      await canal.permissionOverwrites.set(overwritesDoPlano(plano),
+        'Golem-controle privado: so Pedro e o dono').catch(() => {});
+    }
+    console.log('[CONTROLE] #golem-controle privado (Pedro + dono + bot).');
+  } catch (e) { console.error('[CONTROLE] privatizar:', e.message); }
+}
+// Apaga duplicados de canais/categorias/cargos gerenciados. So chamado pelo
+// comando de chefes (organizar servidor/embelezar). Nunca canal desconhecido.
+async function deduplicarGerenciados(guild) {
+  const feito = [];
+  await snapshotGuild(guild);
+  for (const chave of CANAIS_GERENCIADOS_V75) {
+    const lista = [...guild.channels.cache.values()]
+      .filter((c) => c.type === 0 && nomeLimpoCanal(c.name) === chave);
+    if (lista.length < 2) { if (lista[0]) registrarCanal(chave, lista[0].id); continue; }
+    const infos = [];
+    for (const c of lista) {
+      let temHeartbeat = false; let qtd = 0;
+      try {
+        const msgs = await c.messages.fetch({ limit: 20 });
+        qtd = msgs.size;
+        temHeartbeat = [...msgs.values()].some((m) =>
+          /GOLEM-(HEARTBEAT|STATE)/.test(m.content || ''));
+      } catch (e) {}
+      infos.push({ id: c.id, createdTimestamp: c.createdTimestamp, temHeartbeat, qtdMensagens: qtd, canal: c });
+    }
+    const manter = escolherCanalManter(infos);
+    registrarCanal(chave, manter.id);
+    for (const info of infos) {
+      if (info.id === manter.id) continue;
+      try {
+        await info.canal.delete('Duplicado gerenciado pelo Golem (v75)');
+        feito.push('Apaguei duplicado #' + chave);
+        console.log('[DEDUPE] Apaguei #' + chave + ' duplicado (' + info.id + '), mantive ' + manter.id);
+      } catch (e) { feito.push('⚠️ Nao apaguei duplicado #' + chave + ': ' + e.message); }
+    }
+    if (chave === 'golem-controle' && canalControle && canalControle.id !== manter.id) {
+      canalControle = manter.canal; msgHeartbeat = null;
+    }
+  }
+  // Contagem de membros (voz): mantem o mais antigo.
+  const contagens = [...guild.channels.cache.values()]
+    .filter((c) => c.type === 2 && ehCanalContagem(c.name))
+    .sort((a, b) => (a.createdTimestamp || 0) - (b.createdTimestamp || 0));
+  for (const extra of contagens.slice(1)) {
+    try { await extra.delete('Duplicado gerenciado pelo Golem (v75)'); feito.push('Apaguei canal de contagem duplicado'); }
+    catch (e) { feito.push('⚠️ Nao apaguei contagem duplicada: ' + e.message); }
+  }
+  // Categorias gerenciadas duplicadas (mesmo sinonimo): mantem a mais antiga
+  // com canais; apaga extras VAZIAS (com canal dentro, so avisa).
+  for (const def of CATEGORIAS_V72) {
+    const cats = [...guild.channels.cache.values()]
+      .filter((c) => c.type === 4 && def.sinonimos.includes(nomeLimpoCanal(c.name)))
+      .sort((a, b) => (a.createdTimestamp || 0) - (b.createdTimestamp || 0));
+    for (const extra of cats.slice(1)) {
+      const filhos = [...guild.channels.cache.values()].filter((c) => c.parentId === extra.id);
+      if (filhos.length) { feito.push('⚠️ Categoria duplicada ' + extra.name + ' tem canais, nao apaguei'); continue; }
+      try { await extra.delete('Duplicado gerenciado pelo Golem (v75)'); feito.push('Apaguei categoria duplicada ' + extra.name); }
+      catch (e) { feito.push('⚠️ Nao apaguei categoria ' + extra.name + ': ' + e.message); }
+    }
+  }
+  // Cargos gerenciados duplicados: mantem o mais alto; apaga extra sem
+  // membros e sem permissoes proprias; senao so avisa.
+  const nomesCargos = CARGOS_BONITOS_V73.concat(CARGOS_NIVEL_V73).map((c) => nomeLimpoCanal(c.nome));
+  for (const chave of nomesCargos) {
+    const cargos = [...guild.roles.cache.values()]
+      .filter((r) => nomeLimpoCanal(r.name) === chave)
+      .sort((a, b) => (b.position || 0) - (a.position || 0));
+    for (const extra of cargos.slice(1)) {
+      const semMembros = !extra.members || extra.members.size === 0;
+      const semPerms = !extra.permissions || extra.permissions.bitfield === 0n;
+      if (semMembros && semPerms && extra.editable) {
+        try { await extra.delete('Duplicado gerenciado pelo Golem (v75)'); feito.push('Apaguei cargo duplicado ' + extra.name); }
+        catch (e) { feito.push('⚠️ Nao apaguei cargo ' + extra.name + ': ' + e.message); }
+      } else {
+        feito.push('⚠️ Cargo duplicado ' + extra.name + ' tem membros/permissoes, nao apaguei');
+      }
+    }
+  }
+  return feito;
+}
+
+
+
+
 
 function urlCanal(guild, canal) {
   return canal ? 'https://discord.com/channels/' + guild.id + '/' + canal.id : null;
@@ -1674,7 +1863,11 @@ function containerAnuncios(guild, banner) {
     'GOLEM-CONTAINER:anuncios', COR.anuncios, null, banner);
 }
 async function garantirImpulsos(guild) {
+  return comTravaCriacao(() => garantirImpulsosInterno(guild));
+}
+async function garantirImpulsosInterno(guild) {
   const feito = [];
+  await snapshotGuild(guild);
   let cargo = guild.roles.cache.find((r) => /impulsionador/.test(nomeLimpoCanal(r.name)));
   if (!cargo) {
     cargo = await guild.roles.create({ name: '💎 Impulsionador', color: 0xf47fff, hoist: true }).catch(() => null);
@@ -1682,13 +1875,13 @@ async function garantirImpulsos(guild) {
   }
   const catRecepcao = [...guild.channels.cache.values()].find((c) => c.type === 4 &&
     CATEGORIAS_V72[0].sinonimos.includes(nomeLimpoCanal(c.name)));
-  let canalImpulsos = canalPorNome(guild, /^impulsos$|impulsos/);
+  let canalImpulsos = acharCanalGerenciado(guild, 'impulsos');
   if (!canalImpulsos) {
     canalImpulsos = await guild.channels.create({ name: '💎・impulsos', type: 0,
       topic: '💎 Beneficios de impulsionar o servidor.', parent: catRecepcao ? catRecepcao.id : undefined }).catch(() => null);
     if (canalImpulsos) feito.push('Canal 💎・impulsos');
   }
-  let chatImp = canalPorNome(guild, /chat-impulsionadores/);
+  let chatImp = acharCanalGerenciado(guild, 'chat-impulsionadores');
   if (!chatImp && cargo) {
     const overwrites = [{ id: guild.roles.everyone.id, deny: [PermissionFlagsBits.ViewChannel] },
       { id: cargo.id, allow: [PermissionFlagsBits.ViewChannel] }];
@@ -1699,7 +1892,22 @@ async function garantirImpulsos(guild) {
     chatImp = await guild.channels.create({ name: '💎・chat-impulsionadores', type: 0,
       topic: '💎 Chat exclusivo de quem impulsiona o servidor.',
       parent: catRecepcao ? catRecepcao.id : undefined, permissionOverwrites: overwrites }).catch(() => null);
-    if (chatImp) feito.push('Canal privado 💎・chat-impulsionadores');
+    if (chatImp) { feito.push('Canal privado 💎・chat-impulsionadores'); registrarCanal('chat-impulsionadores', chatImp.id); }
+  }
+  if (canalImpulsos) registrarCanal('impulsos', canalImpulsos.id);
+  if (chatImp && cargo) {
+    // v75: garante privacidade mesmo se o canal ja existia publico.
+    try {
+      const cargos = [cargo.id];
+      for (const nomeCargo of ['chefe', 'moderacao']) {
+        const r = guild.roles.cache.find((x) => nomeLimpoCanal(x.name).includes(nomeCargo));
+        if (r) cargos.push(r.id);
+      }
+      const plano = planoPermissoesPrivado('impulsionadores',
+        { everyone: guild.roles.everyone.id, bot: client.user && client.user.id, cargos });
+      await chatImp.permissionOverwrites.set(overwritesDoPlano(plano),
+        'Chat dos impulsionadores: privado');
+    } catch (e) { console.error('[IMPULSOS] privatizar chat:', e.message); }
   }
   return { cargo, canalImpulsos, chatImp, feito };
 }
@@ -1761,6 +1969,7 @@ async function postarContainers(guild) {
 // v73: cargos bonitos (cor/destaque/nome com emoji). NUNCA mexe em permissoes.
 async function garantirCargosBonitos(guild) {
   const feito = [];
+  await snapshotGuild(guild); // v75: nao criar cargo que ja existe
   const existentes = [...guild.roles.cache.values()].map((r) => ({ name: r.name, color: r.color, hoist: r.hoist }));
   for (const item of planoCargos(existentes)) {
     try {
@@ -1832,6 +2041,11 @@ async function embelezarCanais(message) {
 async function organizarServidor(message) {
   const guild = message.guild;
   const feito = [];
+  // v75: primeiro limpa duplicados gerenciados e esconde o controle.
+  feito.push(...await deduplicarGerenciados(guild).catch((e) => ['⚠️ Dedupe: ' + e.message]));
+  const controle = acharCanalGerenciado(guild, 'golem-controle');
+  if (controle) await privatizarCanalControle(guild, controle);
+  await snapshotGuild(guild);
   const falhas = [];
   // 1) Categorias: reaproveita existente (sinonimo), cria faltante, ordena.
   const categorias = {};
@@ -1839,6 +2053,11 @@ async function organizarServidor(message) {
     const def = CATEGORIAS_V72[i];
     let cat = [...guild.channels.cache.values()].find((c) => c.type === 4 &&
       def.sinonimos.includes(nomeLimpoCanal(c.name)));
+    if (!cat) {
+      await snapshotGuild(guild);
+      cat = [...guild.channels.cache.values()].find((c) => c.type === 4 &&
+        def.sinonimos.includes(nomeLimpoCanal(c.name)));
+    }
     if (!cat) {
       cat = await guild.channels.create({ name: def.nome, type: 4 }).catch(() => null);
       if (cat) feito.push('Categoria ' + def.nome);
@@ -1857,9 +2076,11 @@ async function organizarServidor(message) {
     const existe = [...guild.channels.cache.values()].some((c) => c.type === 0 && slot.re.test(nomeLimpoCanal(c.name)));
     if (existe) continue;
     const cat = categorias[slot.cat];
+    await snapshotGuild(guild); // v75: confere fresco antes de criar
+    if ([...guild.channels.cache.values()].some((c) => c.type === 0 && slot.re.test(nomeLimpoCanal(c.name)))) continue;
     const novo = await guild.channels.create({ name: nomeBonitoCanal(slot.emoji, slot.criar), type: 0,
       topic: slot.topico, parent: cat ? cat.id : undefined }).catch(() => null);
-    if (novo) feito.push('Canal ' + novo.name);
+    if (novo) { feito.push('Canal ' + novo.name); registrarCanal(slot.criar, novo.id); }
   }
   // 3) Move/renomeia/posiciona conforme o plano (sem tocar permissoes).
   const plano = planoOrganizacao([...guild.channels.cache.values()]);
@@ -2047,7 +2268,7 @@ client.on('messageCreate', async (message) => {
     }
     return;
   }
-  if (/golem-controle/.test(normTxt(message.channel.name || ''))) return;
+  if (nomeLimpoCanal(message.channel.name || '') === 'golem-controle') return;
   if (message.author.bot || !message.guild) return;
   if (!instanciaAtiva) return; // v67: PC reserva nao processa nada
   try { registrarXp(message); } catch (e) {}
@@ -2691,7 +2912,7 @@ client.on('messageCreate', async (message) => {
 
 // ===== v24: boas-vindas, alerta de live, XP/ranking, log, enquete, sorteio =====
 function canalPorNome(guild, padrao) {
-  return [...guild.channels.cache.values()].find((c) => c.type === 0 && padrao.test(normTxt(c.name))) || null;
+  return [...guild.channels.cache.values()].find((c) => c.type === 0 && padrao.test(nomeLimpoCanal(c.name))) || null; // v75: nomeLimpo mantem hifen (normTxt virava espaco e nunca achava chat-impulsionadores)
 }
 
 // ===== v74: canal #status-da-galera (quem ta online / ultima vez) =====
@@ -2734,8 +2955,8 @@ function linhasStatusGalera(guild) {
   return montarLinhasStatus(st, { presencasAtivas, agora: Date.now() });
 }
 async function garantirCanalStatus(guild) {
-  let canal = [...guild.channels.cache.values()].find((c) => c.type === 0 &&
-    nomeLimpoCanal(c.name) === 'status-da-galera') || null;
+  await snapshotGuild(guild);
+  let canal = acharCanalGerenciado(guild, 'status-da-galera');
   if (!canal) {
     const cat = [...guild.channels.cache.values()].find((c) => c.type === 4 &&
       CATEGORIAS_V72[1].sinonimos.includes(nomeLimpoCanal(c.name)));
@@ -2748,7 +2969,7 @@ async function garantirCanalStatus(guild) {
         { id: client.user.id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ManageMessages] },
       ],
     }).catch((e) => { console.error('[STATUS] Nao criei #status-da-galera:', e.message); return null; });
-    if (canal) console.log('[STATUS] Canal #status-da-galera criado.');
+    if (canal) { console.log('[STATUS] Canal #status-da-galera criado.'); registrarCanal('status-da-galera', canal.id); }
     return canal;
   }
   // Ja existe: garante somente-leitura pros membros (sem apagar o resto).
@@ -2977,7 +3198,10 @@ const contagemEstado = new Map(); // guildId -> {ultimoRenameEm, timer}
 async function atualizarContagemMembros(guild) {
   if (!guild || !instanciaAtiva) return;
   try {
-    let canal = [...guild.channels.cache.values()].find((c) => c.type === 2 && ehCanalContagem(c.name));
+    await snapshotGuild(guild);
+    let canal = [...guild.channels.cache.values()]
+      .filter((c) => c.type === 2 && ehCanalContagem(c.name))
+      .sort((a, b) => (a.createdTimestamp || 0) - (b.createdTimestamp || 0))[0] || null;
     const total = guild.memberCount || 0;
     if (!canal) {
       const catRecepcao = [...guild.channels.cache.values()].find((c) => c.type === 4 &&
@@ -3543,16 +3767,25 @@ function lerHeartbeat(texto) {
 }
 async function acharCanalControle() {
   for (const guild of client.guilds.cache.values()) {
-    let canal = [...guild.channels.cache.values()].find((c) => c.type === 0 && normTxt(c.name).includes('golem-controle'));
+    await snapshotGuild(guild);
+    // v75: nomeLimpoCanal mantem o hifen (normTxt quebrava e duplicava).
+    let canal = acharCanalGerenciado(guild, 'golem-controle');
     if (!canal) {
       try {
-        canal = await guild.channels.create({ name: 'golem-controle', topic: 'Controle interno do Golem: revezamento entre PCs. Nao mexer.' });
-        console.log('[REVEZAMENTO] Criei o canal #golem-controle em ' + guild.name);
+        const pessoas = await idsControlePrivado(guild);
+        const plano = planoPermissoesPrivado('controle',
+          { everyone: guild.roles.everyone.id, bot: client.user && client.user.id, pessoas });
+        canal = await guild.channels.create({ name: 'golem-controle',
+          topic: 'Controle interno do Golem: revezamento entre PCs. Nao mexer.',
+          permissionOverwrites: overwritesDoPlano(plano) });
+        console.log('[REVEZAMENTO] Criei o canal privado #golem-controle em ' + guild.name);
       } catch (e) {
         console.error('[REVEZAMENTO] Nao consegui criar #golem-controle (sem permissao?):', e.message);
         continue;
       }
     }
+    registrarCanal('golem-controle', canal.id);
+    await privatizarCanalControle(guild, canal); // boot: sempre privado
     return canal;
   }
   return null;

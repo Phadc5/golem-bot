@@ -1,5 +1,5 @@
 {
-  "versao": 74,
+  "versao": 75,
   "url": "https://raw.githubusercontent.com/Phadc5/golem-bot/main/index.js",
-  "notas": "Nitro gratis, duo, contagem, aniversarios, sugestoes, status da galera, organizar servidor faz tudo."
+  "notas": "Corrige duplicacao de canais e golem-controle privado so Pedro e dono."
 }
