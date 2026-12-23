@@ -1,5 +1,1 @@
-{
-  "versao": 75,
-  "url": "https://raw.githubusercontent.com/Phadc5/golem-bot/main/index.js",
-  "notas": "Corrige duplicacao de canais e golem-controle privado so Pedro e dono."
-}
+{"versao": 77, "arquivo": "index.js"}
