@@ -1,7 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
-const { Client, GatewayIntentBits, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, StringSelectMenuBuilder } = require('discord.js');
+const { Client, GatewayIntentBits, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, StringSelectMenuBuilder, ContainerBuilder, TextDisplayBuilder, SeparatorBuilder, SectionBuilder, MessageFlags, PermissionFlagsBits } = require('discord.js');
 const {
   joinVoiceChannel,
   createAudioPlayer,
@@ -74,7 +74,7 @@ const SO_NUVEM = MODO === 'nuvem';
 const SO_PC = MODO === 'pc';
 
 // ===== v67: versao, atualizacao com aviso e revezamento entre PCs =====
-const VERSAO_ATUAL = 71;
+const VERSAO_ATUAL = 72;
 // TROCAR se o repositorio mudar: manifesto publico {versao, url, notas}
 const URL_ATUALIZACAO = process.env.GOLEM_URL_ATUALIZACAO || 'https://raw.githubusercontent.com/Phadc5/golem-bot/main/versao.json';
 const NOME_PC = require('os').hostname();
@@ -719,7 +719,9 @@ client.once('ready', async () => {
     { name: 'ajuda', description: 'Ajuda do Golem' },
     { name: 'versao', description: 'Versao atual do Golem' },
     { name: 'atualizar', description: 'Conferir atualizacao do Golem (so chefes)' },
+    { name: 'impulsos', description: 'Beneficios de impulsionar o servidor' },
   ];
+  for (const guild of client.guilds.cache.values()) sincronizarImpulsionadores(guild).catch(() => {});
   for (const guild of client.guilds.cache.values()) {
     guild.commands.set(slash).then(() => console.log('[SLASH] Comandos / registrados em ' + guild.name)).catch((e) => console.error('[SLASH]', e.message));
   }
@@ -796,6 +798,7 @@ const COMMAND_ALIASES = {
   ranking: ['ranking', 'rank', 'top', 'nivel'],
   meme: ['meme'],
   automatico: ['automatico', 'autoplay'],
+  impulsos: ['impulsos', 'impulso', 'boost', 'boosts'],
 };
 function levenshtein(a, b) {
   const dp = Array.from({ length: a.length + 1 }, (_, i) => [i]);
@@ -1039,127 +1042,326 @@ async function aplicarAdvertencia(message, regra, motivo) {
   console.log('[AUTOMOD] ' + message.author.username + ' regra ' + regra + ' -> ' + castigo);
 }
 
-// --- Embelezar: um emoji discreto por canal, sem exagerar ---
-const EMOJIS_CANAIS = [
-  [/chat-general|chat-geral/, '💬'],
-  [/conteudo|jogos-que-querem/, '🎮'],
-  [/palavrao/, '🤬'],
-  [/pedir-musica/, '🎵'],
-  [/dwonload|download/, '⬇️'],
-  [/corte/, '✂️'],
-  [/palworld/, '🐾'],
-  [/pra-live/, '🔴'],
-  [/conversar/, '🗣️'],
-  [/so-para-adm|só para adm/, '🛡️'],
-  [/^musica$|^musicas$/, '🎧'],
-  [/^general$/, '🌐'],
-  [/^jogos/, '🕹️'],
+// ===== v72: servidor bonito (video do Dune) — categorias na ordem,
+// nomes uniformes com 1 emoji, containers (Components V2) e impulsos.
+// Motor de musica NAO muda.
+// ===== v72-funcoes-puras-inicio (testaveis isoladas) =====
+function nomeLimpoCanal(nome) {
+  let s = String(nome || '').trim();
+  // tira prefixos de emoji/divisor repetidos: "📜・", "💬 | ", "🔴-"
+  s = s.replace(/^[^a-zA-Z0-9À-ÿ]+/, '');
+  s = s.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  s = s.replace(/dwonload/g, 'download');
+  return s.replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+}
+function nomeBonitoCanal(emoji, nome) {
+  return emoji + '・' + nomeLimpoCanal(nome);
+}
+const CATEGORIAS_V72 = [
+  { chave: 'recepcao', nome: '📜・RECEPÇÃO', sinonimos: ['recepcao', 'informacoes', 'informacao', 'inicio'] },
+  { chave: 'comunidade', nome: '💬・COMUNIDADE', sinonimos: ['comunidade'] },
+  { chave: 'musica', nome: '🎵・MÚSICA', sinonimos: ['musica'] },
+  { chave: 'jogos', nome: '🎮・JOGOS', sinonimos: ['jogos'] },
+  { chave: 'cortes', nome: '✂️・CORTES', sinonimos: ['cortes'] },
+  { chave: 'voz', nome: '🔊・VOZ', sinonimos: ['voz', 'voice', 'calls'] },
+  { chave: 'suporte', nome: '🆘・SUPORTE', sinonimos: ['suporte'] },
+  { chave: 'equipe', nome: '🔒・EQUIPE', sinonimos: ['equipe', 'adm', 'administracao', 'staff'] },
 ];
-async function embelezarCanais(message) {
-  let mudados = [];
-  for (const canal of message.guild.channels.cache.values()) {
-    const nomeNorm = normTxt(canal.name);
-    if (/^[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}]/u.test(canal.name)) continue; // ja tem emoji
-    const achado = EMOJIS_CANAIS.find(([re]) => re.test(nomeNorm) || re.test(canal.name.toLowerCase()));
-    if (!achado) continue;
-    try {
-      await canal.setName(achado[1] + '・' + canal.name);
-      mudados.push(achado[1] + ' ' + canal.name);
-    } catch (e) { console.error('[EMBELEZAR]', canal.name, e.message); }
+// Ordem dos canais dentro de cada categoria = ordem desta lista.
+const SLOTS_CANAIS_V72 = [
+  { cat: 'recepcao', emoji: '📜', re: /regras|boas-vindas/, criar: 'regras-e-boas-vindas', topico: '📜 Leia as regras. Zoeira sim, ofensa nao.' },
+  { cat: 'recepcao', emoji: '📣', re: /^anuncios$/, criar: 'anuncios', topico: '📣 Avisos oficiais do servidor e das lives.' },
+  { cat: 'recepcao', emoji: 'ℹ️', re: /^informacoes$/, criar: 'informacoes', topico: 'ℹ️ Como funciona o servidor, o bot e as lives.' },
+  { cat: 'recepcao', emoji: '💎', re: /^impulsos$/, criar: 'impulsos', topico: '💎 Beneficios de impulsionar o servidor.' },
+  { cat: 'recepcao', emoji: '🔴', re: /notifica/, topico: '🔴 Aviso quando o Golem_Sinistro entrar ao vivo. Ativa o sino!' },
+  { cat: 'recepcao', emoji: '💎', re: /^chat-impulsionadores$/, topico: '💎 Chat exclusivo de quem impulsiona o servidor.' },
+  { cat: 'comunidade', emoji: '💬', re: /chat-general|chat-geral/, topico: '💬 Conversa livre da galera. Cada assunto no seu canal, o resto e aqui.' },
+  { cat: 'comunidade', emoji: '👋', re: /^apresente-se$/, criar: 'apresente-se', topico: '👋 Chegou agora? Se apresenta pra galera!' },
+  { cat: 'comunidade', emoji: '😂', re: /^memes/, criar: 'memes-e-clips', topico: '😂 Memes e clips engracados. Sem +18.' },
+  { cat: 'comunidade', emoji: '💡', re: /^sugestoes$/, criar: 'sugestoes', topico: '💡 Ideias pro servidor e pras lives. As melhores a gente faz.' },
+  { cat: 'comunidade', emoji: '🤬', re: /palavrao/, topico: '🤬 Area liberada pra desabafar. Sem ofender ninguem de verdade.' },
+  { cat: 'musica', emoji: '🎵', re: /pedir-musica/, topico: '🎵 Peca musica: tocar <nome> ou cola uma playlist de <artista>. So quem pediu pula/pausa.' },
+  { cat: 'musica', emoji: '🤖', re: /^comandos-do-golem$/, criar: 'comandos-do-golem', topico: '🤖 Teste comandos do Golem aqui sem poluir os outros canais.' },
+  { cat: 'jogos', emoji: '🎮', re: /conteudo|jogos-que/, topico: '🎮 Sugira jogos e conteudos que voce quer ver na live.' },
+  { cat: 'jogos', emoji: '🐾', re: /palworld/, topico: '🐾 Tudo de Palworld: prints, dicas e seus Pals.' },
+  { cat: 'jogos', emoji: '🎁', re: /promo|jogos-gratis/, topico: '🎁 Promocoes e jogos gratis todo dia as 10h.' },
+  { cat: 'jogos', emoji: '⬇️', re: /download/, topico: '⬇️ Links de download ficam aqui. Confira a fonte antes de baixar.' },
+  { cat: 'cortes', emoji: '✂️', re: /corte/, topico: '✂️ Melhores momentos das lives do Golem_Sinistro.' },
+  { cat: 'suporte', emoji: '🆘', re: /^suporte$/, criar: 'suporte', topico: '🆘 Precisa de ajuda? Descreve o problema aqui que a equipe responde.' },
+  { cat: 'suporte', emoji: '❓', re: /^duvidas$/, criar: 'duvidas', topico: '❓ Duvidas sobre o servidor, o bot e as lives.' },
+  { cat: 'equipe', emoji: '🛡️', re: /so-para-adm/, topico: '🛡️ Canal da administracao: logs e assuntos internos.' },
+];
+// Plano puro: recebe [{id,name,type}] e devolve onde cada canal conhecido
+// deve ficar. Nao mexe em #golem-controle nem em canal desconhecido.
+function planoOrganizacao(canais) {
+  const usados = new Set();
+  const plano = [];
+  const posPorCat = {};
+  const proximaPos = (cat) => { posPorCat[cat] = (posPorCat[cat] || 0) + 1; return posPorCat[cat] - 1; };
+  for (const slot of SLOTS_CANAIS_V72) {
+    const canal = canais.find((c) => c.type === 0 && !usados.has(c.id) &&
+      nomeLimpoCanal(c.name) !== 'golem-controle' && slot.re.test(nomeLimpoCanal(c.name)));
+    if (!canal) continue;
+    usados.add(canal.id);
+    plano.push({ id: canal.id, categoria: slot.cat, posicao: proximaPos(slot.cat),
+      nomeNovo: nomeBonitoCanal(slot.emoji, canal.name), topico: slot.topico || null });
   }
+  // Voz: todo canal de voz vai pra categoria VOZ, nome uniforme tambem.
+  for (const canal of canais) {
+    if (canal.type !== 2 || usados.has(canal.id)) continue;
+    usados.add(canal.id);
+    plano.push({ id: canal.id, categoria: 'voz', posicao: proximaPos('voz'),
+      nomeNovo: nomeBonitoCanal('🔊', canal.name), topico: null });
+  }
+  return plano;
+}
+// Impulsionador (boost) ganha 4x XP. Aceita member do discord.js ou objeto simples.
+function multiplicadorXp(member) {
+  if (!member) return 1;
+  if (member.premiumSince) return 4;
+  const cargos = member.roles && member.roles.cache;
+  if (cargos) {
+    const lista = typeof cargos.values === 'function' ? [...cargos.values()] : cargos;
+    if (lista.some((r) => /impulsionador/.test(nomeLimpoCanal(r.name || '')))) return 4;
+  }
+  return 1;
+}
+// O que fazer com o cargo 💎 Impulsionador numa mudanca de membro.
+function acaoCargoImpulsionador(antes, depois, temCargo) {
+  const eraBoost = !!(antes && antes.premiumSince);
+  const ehBoost = !!(depois && depois.premiumSince);
+  if (ehBoost && !temCargo) return 'adicionar';
+  if (!ehBoost && temCargo) return 'remover';
+  if (ehBoost && !eraBoost) return 'agradecer';
+  return 'nada';
+}
+// Container (Components V2). B = builders (injetavel pra teste).
+function montarContainer(titulo, linhas, botoes, marcador, cor, B) {
+  const builders = B || { ContainerBuilder, TextDisplayBuilder, SeparatorBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle };
+  const c = new builders.ContainerBuilder();
+  if (cor && c.setAccentColor) c.setAccentColor(cor);
+  c.addTextDisplayComponents(new builders.TextDisplayBuilder().setContent('## ' + titulo));
+  c.addSeparatorComponents(new builders.SeparatorBuilder().setDivider(true));
+  for (const linha of linhas) {
+    c.addTextDisplayComponents(new builders.TextDisplayBuilder().setContent(linha));
+  }
+  if (botoes && botoes.length) {
+    const row = new builders.ActionRowBuilder();
+    for (const b of botoes.slice(0, 5)) {
+      const btn = new builders.ButtonBuilder().setLabel(b.label).setStyle(builders.ButtonStyle.Link).setURL(b.url);
+      if (b.emoji && btn.setEmoji) btn.setEmoji(b.emoji);
+      row.addComponents(btn);
+    }
+    c.addActionRowComponents(row);
+  }
+  if (marcador) c.addTextDisplayComponents(new builders.TextDisplayBuilder().setContent('-# ' + marcador));
+  return c;
+}
+// ===== v72-funcoes-puras-fim =====
+
+function urlCanal(guild, canal) {
+  return canal ? 'https://discord.com/channels/' + guild.id + '/' + canal.id : null;
+}
+function botoesCanais(guild, lista) {
+  return lista.filter(([, canal]) => canal).map(([label, canal, emoji]) =>
+    ({ label, url: urlCanal(guild, canal), emoji }));
+}
+async function enviarContainer(canal, container, embedFallback) {
+  try {
+    if (!ContainerBuilder || !MessageFlags || !MessageFlags.IsComponentsV2) throw new Error('sem Components V2');
+    return await canal.send({ components: [container], flags: MessageFlags.IsComponentsV2 });
+  } catch (e) {
+    console.error('[CONTAINER] fallback embed em #' + canal.name + ':', e.message);
+    return canal.send({ embeds: [embedFallback] });
+  }
+}
+async function limparContainersAntigos(canal, marcador) {
+  try {
+    const msgs = await canal.messages.fetch({ limit: 50 });
+    for (const m of msgs.values()) {
+      if (m.author.id !== canal.client.user.id) continue;
+      const texto = (m.content || '') + JSON.stringify(m.components || []) +
+        (m.embeds || []).map((e) => (e.title || '') + (e.description || '')).join(' ');
+      if (texto.includes(marcador)) await m.delete().catch(() => {});
+    }
+  } catch (e) { console.error('[CONTAINER] limpeza #' + canal.name, e.message); }
+}
+const TEXTO_IMPULSOS = [
+  '💎 **Cargo exclusivo 💎 Impulsionador** (cor rosa/roxa, destaque na lista)',
+  '⚡ **4x XP** em toda mensagem — sobe de nivel voando no `ranking`',
+  '💬 **Chat exclusivo** dos impulsionadores',
+  '❤️ Nosso muito obrigado: cada impulso deixa o servidor mais bonito e com mais recursos pra todo mundo',
+  '-# Dica: com **2 impulsos** o servidor sobe de nivel e libera ainda mais coisas. (O Discord nao conta pra gente quantos impulsos cada pessoa deu, mas a gente sabe quem ajuda 💎)',
+];
+function containerRegras(guild) {
+  const chat = canalPorNome(guild, /chat-general|chat-geral/);
+  const linhas = REGRAS_SERVIDOR.map((r) => r.replace(/^(\d+)\./, '**$1.**'));
+  linhas.push('-# Castigos automaticos: 1a advertencia, 2a silencio de 10min, 3a silencio de 1h, 4a expulsao. Administracao: Pedrao_PH e Golem_Sinistro.');
+  return montarContainer('📜 Regras do Servidor de Live', linhas,
+    botoesCanais(guild, [['💬 Ir pro chat', chat, '💬']]), 'GOLEM-CONTAINER:regras', COR.regras);
+}
+function containerBoasVindas(guild) {
+  const musica = canalPorNome(guild, /pedir-musica/);
+  const notif = canalPorNome(guild, /notifica/);
+  const cortes = canalPorNome(guild, /corte/);
+  const regras = canalPorNome(guild, /regras|boas-vindas/);
+  const linhas = [
+    'Servidor oficial das lives do **Golem_Sinistro** 🎮 Zoeira liberada, ofensa nao.',
+    '🎵 **Musica:** pede no canal de musica com `tocar <nome>` ou `cola uma playlist de <artista>`. So quem pediu pula/pausa a propria musica.',
+    '🔴 **Live:** ativa o sino no canal de notificacao pra saber quando a live comecar (Twitch e TikTok).',
+    '✂️ **Cortes:** melhores momentos das lives no canal de cortes. 🎁 **Promocoes** de jogos todo dia as 10h.',
+    '🤖 **Golem:** conversa chamando pelo nome, `regras`, `ranking`, `meme`, `promocoes`, `impulsos`...',
+    '-# Chegou agora? Le as regras, se apresenta e bora pra call.',
+  ];
+  return montarContainer('👋 Bem-vindo(a) ao Servidor de Live!', linhas,
+    botoesCanais(guild, [['📜 Regras', regras, '📜'], ['🎵 Pedir musica', musica, '🎵'], ['🔴 Notificacao de live', notif, '🔴'], ['✂️ Cortes', cortes, '✂️']]),
+    'GOLEM-CONTAINER:boas-vindas', COR.ok);
+}
+function containerImpulsos(guild) {
+  const chatImp = canalPorNome(guild, /chat-impulsionadores/);
+  const linhas = TEXTO_IMPULSOS.slice();
+  linhas.push('-# Impulsos atuais: **' + (guild.premiumSubscriptionCount || 0) + '** • Nivel do servidor: **' + (guild.premiumTier || 0) + '**');
+  return montarContainer('💎 Impulsione o Servidor de Live!', linhas,
+    botoesCanais(guild, [['💎 Chat dos impulsionadores', chatImp, '💎']]),
+    'GOLEM-CONTAINER:impulsos', 0xf47fff);
+}
+async function garantirImpulsos(guild) {
+  const feito = [];
+  let cargo = guild.roles.cache.find((r) => /impulsionador/.test(nomeLimpoCanal(r.name)));
+  if (!cargo) {
+    cargo = await guild.roles.create({ name: '💎 Impulsionador', color: 0xf47fff, hoist: true }).catch(() => null);
+    if (cargo) feito.push('Cargo 💎 Impulsionador');
+  }
+  const catRecepcao = [...guild.channels.cache.values()].find((c) => c.type === 4 &&
+    CATEGORIAS_V72[0].sinonimos.includes(nomeLimpoCanal(c.name)));
+  let canalImpulsos = canalPorNome(guild, /^impulsos$|impulsos/);
+  if (!canalImpulsos) {
+    canalImpulsos = await guild.channels.create({ name: '💎・impulsos', type: 0,
+      topic: '💎 Beneficios de impulsionar o servidor.', parent: catRecepcao ? catRecepcao.id : undefined }).catch(() => null);
+    if (canalImpulsos) feito.push('Canal 💎・impulsos');
+  }
+  let chatImp = canalPorNome(guild, /chat-impulsionadores/);
+  if (!chatImp && cargo) {
+    const overwrites = [{ id: guild.roles.everyone.id, deny: [PermissionFlagsBits.ViewChannel] },
+      { id: cargo.id, allow: [PermissionFlagsBits.ViewChannel] }];
+    for (const nomeCargo of ['chefe', 'moderacao']) {
+      const r = guild.roles.cache.find((x) => nomeLimpoCanal(x.name).includes(nomeCargo));
+      if (r) overwrites.push({ id: r.id, allow: [PermissionFlagsBits.ViewChannel] });
+    }
+    chatImp = await guild.channels.create({ name: '💎・chat-impulsionadores', type: 0,
+      topic: '💎 Chat exclusivo de quem impulsiona o servidor.',
+      parent: catRecepcao ? catRecepcao.id : undefined, permissionOverwrites: overwrites }).catch(() => null);
+    if (chatImp) feito.push('Canal privado 💎・chat-impulsionadores');
+  }
+  return { cargo, canalImpulsos, chatImp, feito };
+}
+async function sincronizarImpulsionadores(guild) {
+  const { cargo } = await garantirImpulsos(guild);
+  if (!cargo) return;
+  let membros;
+  try { membros = await guild.members.fetch(); } catch (e) { membros = guild.members.cache; }
+  for (const membro of membros.values()) {
+    if (membro.user.bot) continue;
+    const tem = membro.roles.cache.has(cargo.id);
+    const acao = acaoCargoImpulsionador(membro, membro, tem);
+    if (acao === 'adicionar') await membro.roles.add(cargo).catch(() => {});
+    else if (acao === 'remover') await membro.roles.remove(cargo).catch(() => {});
+  }
+}
+async function postarContainers(guild) {
+  const feito = [];
+  const { feito: feitoImp } = await garantirImpulsos(guild);
+  feito.push(...feitoImp);
+  const regras = canalPorNome(guild, /regras|boas-vindas/);
+  if (regras) {
+    await limparContainersAntigos(regras, 'GOLEM-CONTAINER:regras');
+    await limparContainersAntigos(regras, 'GOLEM-CONTAINER:boas-vindas');
+    await enviarContainer(regras, containerBoasVindas(guild),
+      embedSimples(COR.ok, '👋 Bem-vindo(a) ao Servidor de Live!', 'GOLEM-CONTAINER:boas-vindas\nServidor oficial das lives do **Golem_Sinistro** 🎮'));
+    const msg = await enviarContainer(regras, containerRegras(guild),
+      embedSimples(COR.regras, '📜 Regras do servidor', 'GOLEM-CONTAINER:regras\n' + REGRAS_SERVIDOR.join('\n')));
+    if (msg && msg.pin) await msg.pin().catch(() => {});
+    feito.push('Containers de boas-vindas e regras em #' + regras.name);
+  }
+  const anuncios = canalPorNome(guild, /^anuncios$|anuncios/) || canalPorNome(guild, /^informacoes$|informacoes/);
+  if (anuncios) {
+    await limparContainersAntigos(anuncios, 'GOLEM-CONTAINER:boas-vindas');
+    await enviarContainer(anuncios, containerBoasVindas(guild),
+      embedSimples(COR.ok, '👋 Bem-vindo(a) ao Servidor de Live!', 'GOLEM-CONTAINER:boas-vindas\nServidor oficial das lives do **Golem_Sinistro** 🎮'));
+    feito.push('Container de boas-vindas em #' + anuncios.name);
+  }
+  const impulsos = canalPorNome(guild, /impulsos/);
+  if (impulsos) {
+    await limparContainersAntigos(impulsos, 'GOLEM-CONTAINER:impulsos');
+    await enviarContainer(impulsos, containerImpulsos(guild),
+      embedSimples(0xf47fff, '💎 Impulsione o Servidor de Live!', 'GOLEM-CONTAINER:impulsos\n' + TEXTO_IMPULSOS.join('\n')));
+    feito.push('Container de impulsos em #' + impulsos.name);
+  }
+  return feito;
+}
+// Embelezar v72: nome uniforme em todo canal conhecido + containers novos.
+async function embelezarCanais(message) {
+  const guild = message.guild;
+  const mudados = [];
+  const plano = planoOrganizacao([...guild.channels.cache.values()]);
+  for (const item of plano) {
+    const canal = guild.channels.cache.get(item.id);
+    if (!canal || canal.name === item.nomeNovo) continue;
+    try { await canal.setName(item.nomeNovo); mudados.push(item.nomeNovo); }
+    catch (e) { console.error('[EMBELEZAR]', canal.name, e.message); }
+  }
+  mudados.push(...await postarContainers(guild));
   return mudados;
 }
-
-// --- Organizacao profissional do servidor (pedido do Pedro) ---
+// Organizar v72: categorias na ordem do video (recepcao no topo, equipe
+// por ultimo), canais nos lugares certos, nomes uniformes. Idempotente:
+// rodar de novo nao empilha emoji nem renomeia a toa (rate limit!).
 async function organizarServidor(message) {
   const guild = message.guild;
   const feito = [];
-  const estrutura = [
-    ['📢・INFORMAÇÕES', [
-      [/notifica/, '🔴 Aviso quando o Golem_Sinistro entrar ao vivo. Ativa o sino pra nao perder!'],
-      [/promo/, '🎮 Promocoes e jogos gratis todo dia as 10h.'],
-      [/regras|boas-vindas/, '📜 Leia as regras e se apresente. Zoeira sim, ofensa nao.'],
-    ]],
-    ['💬・COMUNIDADE', [
-      [/chat-general|chat-geral/, '💬 Conversa livre da galera. Cada assunto no seu canal, o resto e aqui.'],
-      [/conteudo|jogos-que/, '🎮 Sugira jogos e conteudos que voce quer ver na live.'],
-      [/palavrao/, '🤬 Area liberada pra desabafar. Sem ofender ninguem de verdade.'],
-    ]],
-    ['🎵・MÚSICA', [
-      [/pedir-musica/, '🎵 Peca musica: tocar <nome> ou cola uma playlist de <artista>. So quem pediu pula/pausa.'],
-      [/^musica/, null],
-    ]],
-    ['🎮・JOGOS', [
-      [/palworld/, '🐾 Tudo de Palworld: prints, dicas e seus Pals.'],
-      [/download|dwonload/, '⬇️ Links de download ficam aqui. Confira a fonte antes de baixar.'],
-    ]],
-    ['✂️・CORTES', [
-      [/corte/, '✂️ Melhores momentos das lives do Golem_Sinistro.'],
-    ]],
-    ['🔊・VOZ', [
-      [/pra-live|conversar|general|jogos$|musicas/, null],
-    ]],
-    ['🔒・EQUIPE', [
-      [/so-para-adm|so para adm/, '🔒 Canal da administracao: logs e assuntos internos.'],
-    ]],
-  ];
-  // Canal de regras/boas-vindas se nao existir
-  let boasVindas = [...guild.channels.cache.values()].find((c) => c.type === 0 && /regras|boas-vindas/.test(normTxt(c.name)));
-  if (!boasVindas) {
-    boasVindas = await guild.channels.create({ name: '📜・regras-e-boas-vindas', type: 0 }).catch(() => null);
-    if (boasVindas) feito.push('Criei o canal de regras e boas-vindas');
-  }
-  const criar = [
-    ['📢・INFORMAÇÕES', '📣・anuncios', '📣 Avisos oficiais do servidor e das lives.'],
-    ['💬・COMUNIDADE', '👋・apresente-se', '👋 Chegou agora? Se apresenta pra galera!'],
-    ['💬・COMUNIDADE', '😂・memes-e-clips', '😂 Memes e clips engracados. Sem +18.'],
-    ['💬・COMUNIDADE', '💡・sugestoes', '💡 Ideias pro servidor e pras lives. As melhores a gente faz.'],
-    ['🆘・SUPORTE', '🆘・suporte', '🆘 Precisa de ajuda? Descreve o problema aqui que a equipe responde.'],
-    ['🆘・SUPORTE', '❓・duvidas', '❓ Duvidas sobre o servidor, o bot e as lives.'],
-    ['🎵・MÚSICA', '🤖・comandos-do-golem', '🤖 Teste comandos do Golem aqui sem poluir os outros canais.'],
-  ];
-  for (const [catNome, nome, topico] of criar) {
-    if (![...guild.channels.cache.values()].some((c) => c.type === 0 && normTxt(c.name) === normTxt(nome))) {
-      let cat = [...guild.channels.cache.values()].find((c) => c.type === 4 && normTxt(c.name) === normTxt(catNome));
-      if (!cat) cat = await guild.channels.create({ name: catNome, type: 4 }).catch(() => null);
-      const novo = await guild.channels.create({ name: nome, type: 0, topic: topico, parent: cat ? cat.id : undefined }).catch(() => null);
-      if (novo) feito.push('Canal ' + nome);
-    }
-  }
-  for (let i = 0; i < estrutura.length; i++) {
-    const [nomeCat, canais] = estrutura[i];
-    let cat = [...guild.channels.cache.values()].find((c) => c.type === 4 && normTxt(c.name) === normTxt(nomeCat));
+  const falhas = [];
+  // 1) Categorias: reaproveita existente (sinonimo), cria faltante, ordena.
+  const categorias = {};
+  for (let i = 0; i < CATEGORIAS_V72.length; i++) {
+    const def = CATEGORIAS_V72[i];
+    let cat = [...guild.channels.cache.values()].find((c) => c.type === 4 &&
+      def.sinonimos.includes(nomeLimpoCanal(c.name)));
     if (!cat) {
-      cat = await guild.channels.create({ name: nomeCat, type: 4, position: i }).catch(() => null);
-      if (cat) feito.push('Categoria ' + nomeCat);
+      cat = await guild.channels.create({ name: def.nome, type: 4 }).catch(() => null);
+      if (cat) feito.push('Categoria ' + def.nome);
     }
-    if (!cat) continue;
-    for (const [re, topico] of canais) {
-      const canal = [...guild.channels.cache.values()].find((c) => c.type !== 4 && re.test(normTxt(c.name)));
-      if (!canal) continue;
-      try {
-        if (/dwonload/.test(normTxt(canal.name))) { await canal.setName(canal.name.replace(/dwonload/i, 'download')); feito.push('Corrigi dwonload -> download'); }
-        if (canal.parentId !== cat.id) await canal.setParent(cat.id, { lockPermissions: false });
-        if (topico && canal.type === 0 && canal.topic !== topico) await canal.setTopic(topico);
-      } catch (e) { console.error('[ORGANIZAR]', canal.name, e.message); }
-    }
-  }
-  // Embed fixo de boas-vindas/regras
-  if (boasVindas) {
+    if (!cat) { falhas.push('categoria ' + def.nome); continue; }
+    categorias[def.chave] = cat;
     try {
-      const msgs = await boasVindas.messages.fetch({ limit: 5 });
-      if (!msgs.some((m) => m.author.id === guild.client.user.id)) {
-        const msg = await boasVindas.send({ embeds: [embedSimples(COR.regras, '👋 Bem-vindo(a) ao Servidor de Live!',
-          'Servidor oficial das lives do **Golem_Sinistro** 🎮\n\n' +
-          '📜 **Regras**\n' + REGRAS_SERVIDOR.join('\n') + '\n\n' +
-          '🎵 Peca musica no canal de musica • 🔴 Ative o sino no canal de notificacao pra saber quando a live comecar\n' +
-          '✂️ Cortes das lives no canal de cortes • 🎮 Promocoes todo dia as 10h')] });
-        await msg.pin().catch(() => {});
-        feito.push('Postei e fixei as boas-vindas com as regras');
-      }
-    } catch (e) { console.error('[ORGANIZAR] boas-vindas', e.message); }
+      if (cat.name !== def.nome) { await cat.setName(def.nome); feito.push('Categoria renomeada: ' + def.nome); }
+      if (cat.position !== i) await cat.setPosition(i);
+    } catch (e) { falhas.push(def.nome + ' (' + e.message + ')'); }
   }
-  // Cargos coloridos com hierarquia
+  // 2) Cria canais que faltam (so os da lista; chat-impulsionadores e privado).
+  await garantirImpulsos(guild).then((r) => feito.push(...r.feito)).catch(() => {});
+  for (const slot of SLOTS_CANAIS_V72) {
+    if (!slot.criar) continue;
+    const existe = [...guild.channels.cache.values()].some((c) => c.type === 0 && slot.re.test(nomeLimpoCanal(c.name)));
+    if (existe) continue;
+    const cat = categorias[slot.cat];
+    const novo = await guild.channels.create({ name: nomeBonitoCanal(slot.emoji, slot.criar), type: 0,
+      topic: slot.topico, parent: cat ? cat.id : undefined }).catch(() => null);
+    if (novo) feito.push('Canal ' + novo.name);
+  }
+  // 3) Move/renomeia/posiciona conforme o plano (sem tocar permissoes).
+  const plano = planoOrganizacao([...guild.channels.cache.values()]);
+  for (const item of plano) {
+    const canal = guild.channels.cache.get(item.id);
+    const cat = categorias[item.categoria];
+    if (!canal || !cat) continue;
+    try {
+      if (canal.name !== item.nomeNovo) { await canal.setName(item.nomeNovo); feito.push('Renomeado: ' + item.nomeNovo); }
+      if (canal.parentId !== cat.id) { await canal.setParent(cat.id, { lockPermissions: false }); feito.push(item.nomeNovo + ' -> ' + cat.name); }
+      if (canal.position !== item.posicao) await canal.setPosition(item.posicao);
+      if (item.topico && canal.type === 0 && !canal.topic) await canal.setTopic(item.topico);
+    } catch (e) { falhas.push(canal.name + ' (' + e.message + ')'); }
+  }
+  // 4) Cargos coloridos + impulsionador.
   const cargos = [
     ['👑 Chefe', 0xf1c40f], ['🛡️ Moderação', 0x3498db], ['🎧 DJ da Fila', 0x9b59b6], ['🌱 Novato', 0x2ecc71],
   ];
@@ -1169,6 +1371,8 @@ async function organizarServidor(message) {
       if (cargo) feito.push('Cargo ' + nome);
     }
   }
+  await sincronizarImpulsionadores(guild).catch(() => {});
+  if (falhas.length) feito.push('⚠️ Nao consegui: ' + falhas.join(', ') + ' (permissao ou limite de renomeacao do Discord — tenta de novo daqui a pouco)');
   return feito;
 }
 
@@ -1337,7 +1541,7 @@ client.on('messageCreate', async (message) => {
     }
     // Conversa solta no pedir-musica (sem ser comando) vai pro chat-geral
     if (/pedir-musica|pedir musica/.test(nomeCanal) &&
-        !/^(golem|!)?\s*(tocar|toca|fila|pular|parar|pausar|continuar|adiciona|coloca|bota|tira|ver a|a lista|lista|playlist|promocoes|regras|entrar|sair|versao|atualizar|reiniciar|restart|meme|ranking|rank|nivel|automatico|autoplay|embelezar|expulsar|organizar|cortes|postar cortes)/.test(textoNorm) &&
+        !/^(golem|!)?\s*(tocar|toca|fila|pular|parar|pausar|continuar|adiciona|coloca|bota|tira|ver a|a lista|lista|playlist|promocoes|regras|entrar|sair|versao|atualizar|reiniciar|restart|meme|ranking|rank|nivel|automatico|autoplay|embelezar|expulsar|organizar|cortes|postar cortes|impulsos|boost)/.test(textoNorm) &&
         !/(preferencia|toca agora|toca primeiro)/.test(textoNorm) &&
         message.content.trim().length > 0) {
       if (await moverPara(acharCanal(/chat-general|chat-geral/), '💬')) return;
@@ -1611,11 +1815,17 @@ client.on('messageCreate', async (message) => {
 
     if (cmd === 'embelezar' && !rest) {
       if (!ehChefe(message)) return message.reply('Embelezar o servidor eu so faco se o Pedrao_PH ou o Golem_Sinistro pedir.');
-      const status = await message.reply('Colocando um emoji discreto em cada canal, senhor...');
+      const status = await message.reply('Embelezando: nomes uniformes + containers de regras/boas-vindas/impulsos, senhor...');
       const mudados = await embelezarCanais(message);
       return status.edit(mudados.length
         ? { content: '', embeds: [embedSimples(COR.ok, '✨ Servidor embelezado', mudados.join('\n'))] }
-        : 'Nenhum canal precisou de mudanca, senhor. Ja ta tudo com emoji ou fora da minha lista.');
+        : 'Nada precisou de mudanca, senhor. Ja ta tudo bonito.');
+    }
+
+    if (cmd === 'impulsos' && !rest) {
+      const g = message.guild;
+      return message.reply({ embeds: [embedSimples(0xf47fff, '💎 Impulsos do servidor',
+        TEXTO_IMPULSOS.join('\n') + '\n\nImpulsos atuais: **' + (g.premiumSubscriptionCount || 0) + '** • Nivel: **' + (g.premiumTier || 0) + '**')] });
     }
 
     if (cmd === 'regras' && !rest) {
@@ -1881,8 +2091,13 @@ if (!SO_PC) {
     if (novato) member.roles.add(novato).catch(() => {});
     const geral = canalPorNome(member.guild, /chat-general|chat-geral/);
     if (geral) {
-      geral.send({ embeds: [embedSimples(COR.ok, '👋 Bem-vindo(a) ao Servidor de Live!',
-        'Salve, <@' + member.id + '>! 🎮\nDa uma lida nas `regras`, pede musica no canal de musica e fica de olho no canal de notificacao de live.\nZoeira liberada, ofensa nao. Bora!')] }).catch(() => {});
+      geral.send('<@' + member.id + '>').then(() => enviarContainer(geral,
+        montarContainer('👋 Bem-vindo(a) ao Servidor de Live!',
+          ['Salve, <@' + member.id + '>! 🎮', 'Da uma lida nas `regras`, pede musica no canal de musica e fica de olho no canal de notificacao de live.', '-# Zoeira liberada, ofensa nao. Bora!'],
+          botoesCanais(member.guild, [['📜 Regras', canalPorNome(member.guild, /regras|boas-vindas/), '📜'], ['🎵 Pedir musica', canalPorNome(member.guild, /pedir-musica/), '🎵']]),
+          null, COR.ok),
+        embedSimples(COR.ok, '👋 Bem-vindo(a) ao Servidor de Live!',
+          'Salve, <@' + member.id + '>! 🎮\nDa uma lida nas `regras`, pede musica no canal de musica e fica de olho no canal de notificacao de live.\nZoeira liberada, ofensa nao. Bora!'))).catch(() => {});
     }
     const log = canalPorNome(member.guild, /so-para-adm|so para adm/);
     if (log) log.send('📥 **' + member.user.username + '** entrou no servidor.').catch(() => {});
@@ -1891,6 +2106,28 @@ if (!SO_PC) {
     if (!instanciaAtiva) return;
     const log = canalPorNome(member.guild, /so-para-adm|so para adm/);
     if (log) log.send('📤 **' + member.user.username + '** saiu do servidor.').catch(() => {});
+  });
+  // v72: impulso (boost) -> cargo 💎 Impulsionador + agradecimento
+  client.on('guildMemberUpdate', async (antes, depois) => {
+    if (!instanciaAtiva) return;
+    try {
+      const { cargo, canalImpulsos } = await garantirImpulsos(depois.guild);
+      if (!cargo) return;
+      const tem = depois.roles.cache.has(cargo.id);
+      const acao = acaoCargoImpulsionador(antes, depois, tem);
+      if (acao === 'adicionar') await depois.roles.add(cargo).catch(() => {});
+      else if (acao === 'remover') await depois.roles.remove(cargo).catch(() => {});
+      if (!antes.premiumSince && depois.premiumSince) {
+        const destino = canalImpulsos || canalPorNome(depois.guild, /anuncios/) || canalPorNome(depois.guild, /chat-general|chat-geral/);
+        if (destino) await enviarContainer(destino,
+          montarContainer('💎 Novo impulso no servidor!',
+            ['<@' + depois.id + '> impulsionou o **Servidor de Live**! 🎉',
+             'Ganhou o cargo **💎 Impulsionador**, **4x XP** e o chat exclusivo. Muito obrigado! ❤️',
+             '-# Quer ajudar tambem? Manda `impulsos` pra ver os beneficios.'],
+            [], null, 0xf47fff),
+          embedSimples(0xf47fff, '💎 Novo impulso no servidor!', '<@' + depois.id + '> impulsionou o servidor! Ganhou cargo 💎 Impulsionador e 4x XP. Muito obrigado! ❤️'));
+      }
+    } catch (e) { console.error('[IMPULSOS]', e.message); }
   });
   client.on('messageDelete', async (msg) => {
     if (!instanciaAtiva) return;
@@ -1992,7 +2229,7 @@ function registrarXp(message) {
   const id = message.author.id;
   const antes = nivelDe(xpDados[id] ? xpDados[id].xp : 0);
   if (!xpDados[id]) xpDados[id] = { xp: 0, nome: message.author.username };
-  xpDados[id].xp += 10 + Math.floor(Math.random() * 11);
+  xpDados[id].xp += (10 + Math.floor(Math.random() * 11)) * multiplicadorXp(message.member); // v72: impulsionador 4x
   xpDados[id].nome = message.author.username;
   try { fs.writeFileSync(xpPath, JSON.stringify(xpDados)); } catch (e) {}
   agendarSyncEstado();
