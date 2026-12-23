@@ -65,8 +65,10 @@ const client = new Client({
     GatewayIntentBits.GuildVoiceStates,
     GatewayIntentBits.GuildMembers,
     GatewayIntentBits.GuildMessageReactions,
+    GatewayIntentBits.GuildPresences, // v74: status da galera (precisa ligar no Developer Portal; sem isso, login cai pro fallback sem presencas)
   ],
 });
+let presencasAtivas = true; // vira false se o portal nao tiver Presence Intent
 
 // MODO: completo (padrao, PC) | nuvem (servidor 24h, sem musica/cortes) | pc (so musica/cortes)
 const MODO = (process.env.MODO || 'completo').toLowerCase();
@@ -74,7 +76,7 @@ const SO_NUVEM = MODO === 'nuvem';
 const SO_PC = MODO === 'pc';
 
 // ===== v67: versao, atualizacao com aviso e revezamento entre PCs =====
-const VERSAO_ATUAL = 73;
+const VERSAO_ATUAL = 74;
 // TROCAR se o repositorio mudar: manifesto publico {versao, url, notas}
 const URL_ATUALIZACAO = process.env.GOLEM_URL_ATUALIZACAO || 'https://raw.githubusercontent.com/Phadc5/golem-bot/main/versao.json';
 const NOME_PC = require('os').hostname();
@@ -104,7 +106,7 @@ let ultimaChecagemAtualizacao = 0;
 const sessions = new Map();
 // --- Visual: cartoes coloridos (embeds) em vez de texto seco ---
 // v73: paleta consistente (roxo Golem #7C3AED como cor-mae)
-const COR = { golem: 0x7c3aed, musica: 0x7c3aed, fila: 0x5865f2, ok: 0x22c55e, aviso: 0xfee75c, erro: 0xed4245, regras: 0xeb459e, promo: 0xf5a623, anuncios: 0xf59e0b, boasVindas: 0x22c55e, impulsos: 0xf47fff, live: 0xed4245, nivel: 0xf1c40f, comunidade: 0x38bdf8, suporte: 0xfb923c };
+const COR = { golem: 0x7c3aed, musica: 0x7c3aed, fila: 0x5865f2, ok: 0x22c55e, aviso: 0xfee75c, erro: 0xed4245, regras: 0xeb459e, promo: 0xf5a623, anuncios: 0xf59e0b, boasVindas: 0x22c55e, impulsos: 0xf47fff, nitro: 0x5865f2, duo: 0x22c55e, aniversario: 0xec4899, sugestao: 0xf59e0b, status: 0x7c3aed, live: 0xed4245, nivel: 0xf1c40f, comunidade: 0x38bdf8, suporte: 0xfb923c };
 function thumbYouTube(url) {
   const m = String(url || '').match(/(?:v=|youtu\.be\/|shorts\/)([A-Za-z0-9_-]{6,})/);
   return m ? 'https://i.ytimg.com/vi/' + m[1] + '/hqdefault.jpg' : null;
@@ -721,6 +723,12 @@ client.once('ready', async () => {
     { name: 'versao', description: 'Versao atual do Golem' },
     { name: 'atualizar', description: 'Conferir atualizacao do Golem (so chefes)' },
     { name: 'impulsos', description: 'Beneficios de impulsionar o servidor' },
+    { name: 'duo', description: 'Procurar duo pra jogar', options: [{ name: 'jogo', description: 'Qual jogo?', type: 3, required: false }] },
+    { name: 'nitro', description: 'Ultima promocao de Nitro gratis conhecida' },
+    { name: 'aniversario', description: 'Salvar seu aniversario (DD/MM)', options: [{ name: 'data', description: 'DD/MM', type: 3, required: false }] },
+    { name: 'sugerir', description: 'Sugerir algo pro servidor (com votacao)', options: [{ name: 'texto', description: 'Sua sugestao', type: 3, required: true }] },
+    { name: 'status', description: 'Quem ta online e jogando o que' },
+    { name: 'organizar', description: 'Organizar servidor: faz TUDO num comando so (so chefes)' },
   ];
   for (const guild of client.guilds.cache.values()) sincronizarImpulsionadores(guild).catch(() => {});
   for (const guild of client.guilds.cache.values()) sincronizarCargosNivel(guild).catch(() => {}); // v73
@@ -802,6 +810,11 @@ const COMMAND_ALIASES = {
   meme: ['meme'],
   automatico: ['automatico', 'autoplay'],
   impulsos: ['impulsos', 'impulso', 'boost', 'boosts'],
+  duo: ['duo', 'dupla'],
+  nitro: ['nitro'],
+  aniversario: ['aniversario', 'niver'],
+  sugerir: ['sugerir', 'sugestao', 'sugestoes'],
+  status: ['status', 'online'],
 };
 function levenshtein(a, b) {
   const dp = Array.from({ length: a.length + 1 }, (_, i) => [i]);
@@ -1082,6 +1095,7 @@ const SLOTS_CANAIS_V72 = [
   { cat: 'comunidade', emoji: '👋', re: /^apresente-se$/, criar: 'apresente-se', topico: '👋 Chegou agora? Se apresenta pra galera!' },
   { cat: 'comunidade', emoji: '😂', re: /^memes/, criar: 'memes-e-clips', topico: '😂 Memes e clips engracados. Sem +18.' },
   { cat: 'comunidade', emoji: '💡', re: /^sugestoes$/, criar: 'sugestoes', topico: '💡 Ideias pro servidor e pras lives. As melhores a gente faz.' },
+  { cat: 'comunidade', emoji: '📡', re: /^status-da-galera$/, criar: 'status-da-galera', topico: '📡 Quem ta online, jogando o que, e quando foi a ultima vez de quem ta offline. Atualiza sozinho.' },
   { cat: 'comunidade', emoji: '🤬', re: /palavrao/, topico: '🤬 Area liberada pra desabafar. Sem ofender ninguem de verdade.' },
   { cat: 'musica', emoji: '🎵', re: /pedir-musica/, topico: '🎵 Peca musica: tocar <nome> ou cola uma playlist de <artista>. So quem pediu pula/pausa.' },
   { cat: 'musica', emoji: '🤖', re: /^comandos-do-golem$/, criar: 'comandos-do-golem', topico: '🤖 Teste comandos do Golem aqui sem poluir os outros canais.' },
@@ -1112,6 +1126,7 @@ function planoOrganizacao(canais) {
   // Voz: todo canal de voz vai pra categoria VOZ, nome uniforme tambem.
   for (const canal of canais) {
     if (canal.type !== 2 || usados.has(canal.id)) continue;
+    if (/membros/.test(nomeLimpoCanal(canal.name))) continue; // v74: canal de contagem nao renomeia
     usados.add(canal.id);
     plano.push({ id: canal.id, categoria: 'voz', posicao: proximaPos('voz'),
       nomeNovo: nomeBonitoCanal('🔊', canal.name), topico: null });
@@ -1251,6 +1266,294 @@ function statusPresenca(indice, opcoes) {
 }
 // ===== v73-funcoes-puras-fim =====
 
+
+// ===== v74-funcoes-puras-inicio =====
+// ===== v74: aviso de Nitro gratis + procurar duo — funcoes puras =====
+function decodificarXml(t) {
+  return String(t || '')
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'").replace(/&nbsp;/g, ' ')
+    .replace(/&#(\d+);/g, (m, n) => String.fromCharCode(parseInt(n, 10)))
+    .replace(/&amp;/g, '&').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+}
+function campoXml(bloco, tag) {
+  const m = String(bloco).match(new RegExp('<' + tag + '(?:\\s[^>]*)?>([\\s\\S]*?)</' + tag + '>', 'i'));
+  return m ? decodificarXml(m[1]) : '';
+}
+// RSS simples (Google News): itens {titulo, link, data(ms), descricao, fonte}
+function parseRssItens(xml) {
+  const itens = [];
+  const blocos = String(xml || '').match(/<item[\s>][\s\S]*?<\/item>/gi) || [];
+  for (const bloco of blocos) {
+    const titulo = campoXml(bloco, 'title');
+    const link = campoXml(bloco, 'link');
+    if (!titulo || !/^https?:\/\//.test(link)) continue;
+    const dataTxt = campoXml(bloco, 'pubDate') || campoXml(bloco, 'dc:date');
+    const data = dataTxt ? Date.parse(dataTxt) : NaN;
+    itens.push({ titulo, link, data: isNaN(data) ? null : data,
+      descricao: campoXml(bloco, 'description'), fonte: campoXml(bloco, 'source') });
+  }
+  return itens;
+}
+function normPromo(t) {
+  return String(t || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+}
+// So e promo de verdade se falar Nitro + gratis/free E for recente (<=7 dias).
+// Sem data ou velha = nao posta (nunca inventar promocao).
+function ehPromoNitro(item, agora) {
+  if (!item || !item.data) return false;
+  const idade = (agora || Date.now()) - item.data;
+  if (idade < -24 * 60 * 60 * 1000 || idade > 7 * 24 * 60 * 60 * 1000) return false;
+  const texto = normPromo(item.titulo + ' ' + (item.descricao || ''));
+  return /nitro/.test(texto) && /(gratis|gratuito|free|de graca|sem pagar)/.test(texto);
+}
+// Mais recente valida; se for a mesma ja avisada (ultimoLink), null (dedupe).
+function escolherPromoNitro(itens, ultimoLink, agora) {
+  const validas = (itens || []).filter((i) => ehPromoNitro(i, agora))
+    .sort((a, b) => b.data - a.data);
+  if (!validas.length) return null;
+  if (ultimoLink && validas[0].link === ultimoLink) return null;
+  return validas[0];
+}
+const DUO_DURACAO_MS = 2 * 60 * 60 * 1000; // duo expira em 2h
+function criarDuo(dados) {
+  const agora = dados.agora || Date.now();
+  return { id: dados.id, guildId: dados.guildId, channelId: dados.channelId,
+    jogo: String(dados.jogo || '').trim().slice(0, 80),
+    criadorId: dados.criadorId, criadorNome: dados.criadorNome || '',
+    participantes: [{ id: dados.criadorId, nome: dados.criadorNome || '' }],
+    criadoEm: agora, expiraEm: agora + DUO_DURACAO_MS };
+}
+function duoExpirado(duo, agora) {
+  return !duo || (agora || Date.now()) >= duo.expiraEm;
+}
+// Anti-spam: 1 duo aberto (nao expirado) por pessoa.
+function podeAbrirDuo(duos, userId, agora) {
+  return !Object.values(duos || {}).some((d) =>
+    d.criadorId === userId && !duoExpirado(d, agora));
+}
+function entrarDuo(duos, duoId, user, agora) {
+  const duo = (duos || {})[duoId];
+  if (!duo) return { ok: false, motivo: 'nao-encontrado' };
+  if (duoExpirado(duo, agora)) return { ok: false, motivo: 'expirado', duo };
+  if (duo.participantes.some((p) => p.id === user.id)) return { ok: false, motivo: 'ja-esta', duo };
+  duo.participantes.push({ id: user.id, nome: user.nome || '' });
+  return { ok: true, duo };
+}
+function sairDuo(duos, duoId, userId) {
+  const duo = (duos || {})[duoId];
+  if (!duo) return { ok: false, motivo: 'nao-encontrado' };
+  const antes = duo.participantes.length;
+  duo.participantes = duo.participantes.filter((p) => p.id !== userId);
+  if (duo.participantes.length === antes) return { ok: false, motivo: 'nao-estava', duo };
+  if (!duo.participantes.length) { delete duos[duoId]; return { ok: true, duo, cancelado: true }; }
+  return { ok: true, duo };
+}
+// Remove expirados do mapa; devolve os removidos (pra desabilitar botoes).
+function limparDuosExpirados(duos, agora) {
+  const removidos = [];
+  for (const [id, duo] of Object.entries(duos || {})) {
+    if (duoExpirado(duo, agora)) { removidos.push(duo); delete duos[id]; }
+  }
+  return removidos;
+}
+
+// ===== v74b: contagem de membros, aniversarios, sugestoes — puros =====
+function nomeCanalContagem(total) { return '👥・membros: ' + total; }
+function ehCanalContagem(nome) { return /membros/.test(nomeLimpoCanal(nome)); }
+// Rename de canal tem rate limit (2/10min): no maximo 1 rename a cada 10min,
+// agrupando entradas/saidas que chegarem no meio (so o total final importa).
+function decidirRenomeContagem(estado, total, agora) {
+  const nomeNovo = nomeCanalContagem(total);
+  if (estado.nomeAtual === nomeNovo) return { acao: 'nada', nomeNovo };
+  const desde = agora - (estado.ultimoRenameEm || 0);
+  if (!estado.ultimoRenameEm || desde >= 10 * 60 * 1000) return { acao: 'renomear', nomeNovo };
+  return { acao: 'agendar', nomeNovo, esperaMs: 10 * 60 * 1000 - desde };
+}
+const DIAS_MES = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+// Aceita DD/MM (ano opcional ignorado). 29/02 vale (comemora 28/02 em ano comum).
+function parseAniversario(texto) {
+  const m = String(texto || '').trim().match(/^(\d{1,2})[\/\-.](\d{1,2})(?:[\/\-.]\d{2,4})?$/);
+  if (!m) return null;
+  const dia = parseInt(m[1], 10), mes = parseInt(m[2], 10);
+  if (mes < 1 || mes > 12 || dia < 1 || dia > DIAS_MES[mes - 1]) return null;
+  return { dia, mes };
+}
+function anoBissexto(ano) { return (ano % 4 === 0 && ano % 100 !== 0) || ano % 400 === 0; }
+function ehAniversarioHoje(aniv, data) {
+  if (!aniv) return false;
+  const dia = data.getDate(), mes = data.getMonth() + 1;
+  if (aniv.dia === dia && aniv.mes === mes) return true;
+  // 29/02 em ano nao bissexto comemora dia 28/02
+  return aniv.dia === 29 && aniv.mes === 2 && dia === 28 && mes === 2 && !anoBissexto(data.getFullYear());
+}
+function aniversariantesDoDia(membros, data) {
+  return Object.entries(membros || {})
+    .filter(([, a]) => ehAniversarioHoje(a, data))
+    .map(([id, a]) => ({ id, nome: a.nome || '', dia: a.dia, mes: a.mes }));
+}
+function chaveDia(data) {
+  return data.getFullYear() + '-' + String(data.getMonth() + 1).padStart(2, '0') +
+    '-' + String(data.getDate()).padStart(2, '0');
+}
+function criarSugestao(dados) {
+  return { id: dados.id, guildId: dados.guildId, channelId: dados.channelId,
+    autorId: dados.autorId, autorNome: dados.autorNome || '',
+    texto: String(dados.texto || '').trim().slice(0, 500),
+    votos: {}, criadoEm: dados.agora || Date.now() };
+}
+function contagemVotos(sug) {
+  let sim = 0, nao = 0;
+  for (const v of Object.values((sug && sug.votos) || {})) {
+    if (v === 'sim') sim++; else if (v === 'nao') nao++;
+  }
+  return { sim, nao };
+}
+// 1 voto por pessoa; votar no outro troca; votar no mesmo de novo retira.
+function votarSugestao(sugestoes, id, userId, voto) {
+  const sug = (sugestoes || {})[id];
+  if (!sug) return { ok: false, motivo: 'nao-encontrada' };
+  if (voto !== 'sim' && voto !== 'nao') return { ok: false, motivo: 'voto-invalido', sug };
+  const atual = sug.votos[userId];
+  let acao;
+  if (atual === voto) { delete sug.votos[userId]; acao = 'retirou'; }
+  else { sug.votos[userId] = voto; acao = atual ? 'trocou' : 'votou'; }
+  return { ok: true, acao, sug, contagem: contagemVotos(sug) };
+}
+// ===== v74: status da galera (presencas) — funcoes puras =====
+// ActivityType do discord.js: 0 Playing, 1 Streaming, 2 Listening,
+// 3 Watching, 4 Custom, 5 Competing.
+function extrairAtividade(atividades) {
+  const lista = Array.isArray(atividades) ? atividades : [];
+  let jogo = null, spotify = null, custom = null, outro = null;
+  for (const a of lista) {
+    if (!a || !a.name) continue;
+    const tipo = Number(a.type);
+    if ((tipo === 0 || tipo === 5) && !jogo) jogo = a.name;
+    else if (tipo === 2 && /spotify/i.test(a.name) && !spotify) {
+      spotify = a.details ? a.details + (a.state ? ' — ' + a.state : '') : a.name;
+    } else if (tipo === 4 && !custom) custom = a.state || a.name;
+    else if (!outro) outro = (tipo === 1 ? 'ao vivo: ' : tipo === 3 ? 'assistindo ' : tipo === 2 ? 'ouvindo ' : '') + a.name;
+  }
+  const partes = [];
+  if (jogo) partes.push('🎮 jogando **' + jogo + '**');
+  if (spotify) partes.push('🎧 ouvindo Spotify: ' + spotify);
+  if (!jogo && !spotify && outro) partes.push(outro);
+  if (custom && custom !== 'Custom Status') partes.push('💬 ' + custom);
+  return { jogo: jogo || null, texto: partes.join(' • ') };
+}
+function tempoRelativo(iso, agora) {
+  const t = Date.parse(iso || '');
+  if (!t) return 'nunca visto online';
+  const diff = Math.max(0, (agora || Date.now()) - t);
+  const min = Math.floor(diff / 60000);
+  if (min < 1) return 'agora ha pouco';
+  if (min < 60) return 'ha ' + min + ' min';
+  const h = Math.floor(min / 60);
+  if (h < 24) return 'ha ' + h + 'h';
+  const d = Math.floor(h / 24);
+  if (d < 30) return 'ha ' + d + (d === 1 ? ' dia' : ' dias');
+  const meses = Math.floor(d / 30);
+  if (meses < 12) return 'ha ' + meses + (meses === 1 ? ' mes' : ' meses');
+  const anos = Math.floor(meses / 12);
+  return 'ha ' + anos + (anos === 1 ? ' ano' : ' anos');
+}
+// Atualiza o registro de presenca de uma pessoa (devolve registro novo).
+function atualizarRegistroPresenca(registro, dados, agoraIso) {
+  const reg = Object.assign({}, registro || {});
+  if (dados.nome) reg.nome = dados.nome;
+  if (dados.status) reg.ultimoStatus = dados.status;
+  if (dados.status && dados.status !== 'offline') reg.ultimoOnline = agoraIso;
+  if (dados.jogo) reg.ultimoJogo = dados.jogo;
+  return reg;
+}
+// Mescla presencas de dois PCs: por pessoa fica o ultimoOnline mais novo.
+function mesclarPresenca(local, remoto) {
+  const saida = {};
+  for (const fonte of [local || {}, remoto || {}]) {
+    for (const [id, reg] of Object.entries(fonte)) {
+      if (!reg || typeof reg !== 'object') continue;
+      const atual = saida[id];
+      if (!atual) { saida[id] = Object.assign({}, reg); continue; }
+      const tNovo = Date.parse(reg.ultimoOnline || '') || 0;
+      const tAtual = Date.parse(atual.ultimoOnline || '') || 0;
+      if (tNovo > tAtual) saida[id] = Object.assign({}, atual, reg);
+      else if (!atual.ultimoJogo && reg.ultimoJogo) atual.ultimoJogo = reg.ultimoJogo;
+    }
+  }
+  return saida;
+}
+const EMOJI_STATUS = { online: '🟢', idle: '🟡', dnd: '🔴', offline: '⚫' };
+// Nome/atividade da galera nao pode quebrar o markdown do container.
+function escaparMarkdown(texto) {
+  return String(texto == null ? '' : texto).replace(/([\\`*_~|>#])/g, '\\$1').replace(/@/g, '@\u200b');
+}
+// membros: [{id,nome,bot,status,atividades}] + presenca salva.
+// Devolve secoes prontas (linhas), com teto e "+N outros".
+function montarStatusGalera(membros, presencaSalva, opcoes) {
+  const o = opcoes || {};
+  const agora = o.agora || Date.now();
+  const limite = o.limite || 25;
+  const salva = presencaSalva || {};
+  const presentes = [], offline = [];
+  for (const m of membros || []) {
+    if (!m || !m.id) continue;
+    if (m.bot && m.id !== o.golemId) continue; // bots fora, menos o Golem
+    const status = m.status || 'offline';
+    const nome = m.nome || (salva[m.id] && salva[m.id].nome) || m.id;
+    if (status === 'offline') {
+      const reg = salva[m.id] || {};
+      offline.push({ id: m.id, nome, ultimoOnline: reg.ultimoOnline || null, ultimoJogo: reg.ultimoJogo || null });
+    } else {
+      const at = extrairAtividade(m.atividades);
+      presentes.push({ id: m.id, nome, status, texto: at.texto });
+    }
+  }
+  const ordem = { online: 0, idle: 1, dnd: 2 };
+  presentes.sort((a, b) => (ordem[a.status] - ordem[b.status]) || a.nome.localeCompare(b.nome));
+  offline.sort((a, b) => (Date.parse(b.ultimoOnline || '') || 0) - (Date.parse(a.ultimoOnline || '') || 0));
+  const linhasPresentes = presentes.slice(0, limite).map((p) =>
+    EMOJI_STATUS[p.status] + ' **' + escaparMarkdown(p.nome) + '**' + (p.texto ? ' — ' + escaparMarkdown(p.texto) : ' — online'));
+  if (presentes.length > limite) linhasPresentes.push('-# + ' + (presentes.length - limite) + ' outros online');
+  const linhasOffline = offline.slice(0, limite).map((p) =>
+    '⚫ **' + escaparMarkdown(p.nome) + '** — ' + tempoRelativo(p.ultimoOnline, agora) +
+    (p.ultimoJogo ? ' · último: 🎮 ' + escaparMarkdown(p.ultimoJogo) : ''));
+  if (offline.length > limite) linhasOffline.push('-# + ' + (offline.length - limite) + ' outros offline');
+  return { presentes: linhasPresentes, offline: linhasOffline,
+    totalPresentes: presentes.length, totalOffline: offline.length };
+}
+// v74c: visual do status bem montado (puro, testavel): cabecalho, secoes
+// com contagem, rodape com horario relativo do Discord.
+function montarLinhasStatus(st, opcoes) {
+  const o = opcoes || {};
+  const agora = o.agora || Date.now();
+  const linhas = [];
+  if (o.presencasAtivas === false) {
+    linhas.push('⚠️ **Presence Intent desligada no Developer Portal**: nao consigo ver quem ta online/jogando. Liga em discord.com/developers > Golem > Bot > Presence Intent e reinicia o Golem.');
+  }
+  linhas.push('### 🟢 Online (' + st.totalPresentes + ')');
+  linhas.push(st.presentes.length ? st.presentes.join('\n') : '-# Ninguem online agora. 😴');
+  linhas.push('### ⚫ Offline (' + st.totalOffline + ')');
+  linhas.push(st.offline.length ? st.offline.join('\n') : '-# Ninguem offline.');
+  linhas.push('-# Atualizado <t:' + Math.floor(agora / 1000) + ':R> • só galera do servidor • manda `status` em qualquer canal pra ver aqui mesmo');
+  return linhas;
+}
+// v74c: resumo puro dos passos do comando mestre (✅/⚠️ por passo).
+function resumirPassosOrganizar(passos) {
+  return (passos || []).map((p) => (p.ok ? '✅ ' : '⚠️ ') + '**' + p.nome + '**' +
+    (p.detalhe ? ' — ' + p.detalhe : '')).join('\n');
+}
+// Login sem Presence Intent no portal = erro de intents nao permitidas.
+function ehErroIntentsNaoPermitidas(err) {
+  const texto = String((err && (err.code || err.message)) || err || '');
+  return /DisallowedIntents|disallowed intents|4014/i.test(texto);
+}
+function intentsSemPresenca(bitfield, bitPresenca) {
+  return Number(bitfield) & ~Number(bitPresenca);
+}
+// ===== v74-funcoes-puras-fim =====
+
 // ===== v72-funcoes-puras-fim =====
 
 function urlCanal(guild, canal) {
@@ -1287,10 +1590,11 @@ async function garantirBanner(nome) {
     return null;
   }
 }
-async function enviarContainer(canal, container, embedFallback, bannerArquivo) {
+async function enviarContainer(canal, container, embedFallback, bannerArquivo, opcoes) {
   try {
     if (!ContainerBuilder || !MessageFlags || !MessageFlags.IsComponentsV2) throw new Error('sem Components V2');
     const payload = { components: [container], flags: MessageFlags.IsComponentsV2 };
+    if (opcoes && opcoes.content) { payload.content = opcoes.content; payload.allowedMentions = opcoes.allowedMentions || { parse: [] }; }
     if (bannerArquivo && AttachmentBuilder) {
       payload.files = [new AttachmentBuilder(path.join(__dirname, 'banners', bannerArquivo), { name: bannerArquivo })];
     }
@@ -1303,7 +1607,7 @@ async function enviarContainer(canal, container, embedFallback, bannerArquivo) {
           files: [new AttachmentBuilder(path.join(__dirname, 'banners', bannerArquivo), { name: bannerArquivo })] });
       } catch (e2) { /* segue sem imagem */ }
     }
-    return canal.send({ embeds: [embedFallback] });
+    return canal.send({ content: opcoes && opcoes.content, allowedMentions: (opcoes && opcoes.allowedMentions) || { parse: [] }, embeds: [embedFallback] });
   }
 }
 async function limparContainersAntigos(canal, marcador) {
@@ -1519,6 +1823,7 @@ async function embelezarCanais(message) {
   }
   mudados.push(...await garantirCargosBonitos(guild).catch(() => []));
   mudados.push(...await postarContainers(guild));
+  await atualizarCanalStatus(guild, true).catch(() => {}); // v74: status da galera
   return mudados;
 }
 // Organizar v72: categorias na ordem do video (recepcao no topo, equipe
@@ -1574,8 +1879,60 @@ async function organizarServidor(message) {
   feito.push(...await garantirCargosBonitos(guild).catch(() => []));
   await sincronizarImpulsionadores(guild).catch(() => {});
   await sincronizarCargosNivel(guild).catch(() => {});
+  await atualizarCanalStatus(guild, true).catch(() => {}); // v74: cria/atualiza #status-da-galera
   if (falhas.length) feito.push('⚠️ Nao consegui: ' + falhas.join(', ') + ' (permissao ou limite de renomeacao do Discord — tenta de novo daqui a pouco)');
   return feito;
+}
+
+// v74c: icone/banner/splash do servidor (usado pelo comando e pelo mestre).
+async function aplicarIconeServidor(guild) {
+  const foto = path.join(__dirname, 'golem-foto.png');
+  if (!fs.existsSync(foto)) return ['⚠️ Nao achei a golem-foto.png na minha pasta'];
+  const partes = [];
+  try { await guild.setIcon(foto); partes.push('🖼️ Icone do servidor trocado'); }
+  catch (e) { partes.push('⚠️ Icone nao deu: ' + e.message); }
+  const bannerLocal = path.join(__dirname, 'banners', 'anuncios.png');
+  const imagemBanner = fs.existsSync(bannerLocal) ? bannerLocal : foto;
+  try { await guild.setBanner(imagemBanner); partes.push('🎨 Banner do servidor trocado'); }
+  catch (e) { partes.push('ℹ️ Banner nao liberado (precisa de impulsos/nivel do servidor)'); }
+  try { await guild.setSplash(imagemBanner); partes.push('✨ Splash do convite trocado'); }
+  catch (e) { partes.push('ℹ️ Splash nao liberado (precisa de impulsos)'); }
+  return partes;
+}
+// v74c: COMANDO MESTRE do Pedro — `organizar servidor` (e `embelezar`)
+// aplica TUDO que a gente construiu, num comando so, passo a passo com
+// progresso editado na mesma mensagem. Passo que falha nao para os outros.
+async function organizarTudo(message, progresso) {
+  const guild = message.guild;
+  const passos = [];
+  const definicoes = [
+    ['Estrutura, canais, nomes e topicos', async () => {
+      const feito = await organizarServidor(message);
+      const avisos = feito.filter((f) => f.startsWith('⚠️'));
+      return (feito.length - avisos.length) + ' ajuste(s)' + (avisos.length ? ' · ' + avisos.join(' ') : '');
+    }],
+    ['Cargos bonitos, de nivel e impulsionador', async () => {
+      const mudados = await garantirCargosBonitos(guild);
+      await sincronizarImpulsionadores(guild);
+      await sincronizarCargosNivel(guild);
+      return mudados.length ? mudados.join(', ') : 'ja estavam certos';
+    }],
+    ['Containers com banner (regras, boas-vindas, anuncios, impulsos)', async () => {
+      const feitos = await postarContainers(guild);
+      return feitos.length ? feitos.join(', ') : 'ja estavam postados';
+    }],
+    ['Contagem de membros', async () => { await atualizarContagemMembros(guild); return 'canal 👥 conferido'; }],
+    ['Status da galera', async () => { await atualizarCanalStatus(guild, true); return 'canal 📡 atualizado'; }],
+    ['Icone, banner e splash do servidor', async () => (await aplicarIconeServidor(guild)).join(' · ')],
+  ];
+  for (let i = 0; i < definicoes.length; i++) {
+    const [nome, fn] = definicoes[i];
+    if (progresso) await progresso.edit('🛠️ Organizando tudo (' + (i + 1) + '/' + definicoes.length + '): **' + nome + '**...' +
+      (passos.length ? '\n' + resumirPassosOrganizar(passos) : '')).catch(() => {});
+    try { passos.push({ nome, ok: true, detalhe: await fn() }); }
+    catch (e) { console.error('[ORGANIZAR]', nome, e.message); passos.push({ nome, ok: false, detalhe: e.message }); }
+  }
+  return passos;
 }
 
 // Retorna true se a mensagem quebrou regra e ja foi tratada.
@@ -1743,7 +2100,7 @@ client.on('messageCreate', async (message) => {
     }
     // Conversa solta no pedir-musica (sem ser comando) vai pro chat-geral
     if (/pedir-musica|pedir musica/.test(nomeCanal) &&
-        !/^(golem|!)?\s*(tocar|toca|fila|pular|parar|pausar|continuar|adiciona|coloca|bota|tira|ver a|a lista|lista|playlist|promocoes|regras|entrar|sair|versao|atualizar|reiniciar|restart|meme|ranking|rank|nivel|automatico|autoplay|embelezar|expulsar|organizar|cortes|postar cortes|impulsos|boost|icone)/.test(textoNorm) &&
+        !/^(golem|!)?\s*(tocar|toca|fila|pular|parar|pausar|continuar|adiciona|coloca|bota|tira|ver a|a lista|lista|playlist|promocoes|regras|entrar|sair|versao|atualizar|reiniciar|restart|meme|ranking|rank|nivel|automatico|autoplay|embelezar|expulsar|organizar|cortes|postar cortes|impulsos|boost|icone|duo|nitro|aniversario|sugerir|sugestao|status)/.test(textoNorm) &&
         !/(preferencia|toca agora|toca primeiro)/.test(textoNorm) &&
         message.content.trim().length > 0) {
       if (await moverPara(acharCanal(/chat-general|chat-geral/), '💬')) return;
@@ -1941,18 +2298,7 @@ client.on('messageCreate', async (message) => {
 
     if (/^(icone|banner|splash)( do)? servidor$/.test(norm) || /^(coloca|troca|muda|bota)( o)? (icone|banner)( do)? servidor$/.test(norm)) {
       if (!ehChefe(message)) return message.reply('Icone do servidor eu so troco se o Pedrao_PH ou o Golem_Sinistro pedir.');
-      const foto = path.join(__dirname, 'golem-foto.png');
-      if (!fs.existsSync(foto)) return message.reply('Nao achei a golem-foto.png na minha pasta, senhor.');
-      const partes = [];
-      try { await message.guild.setIcon(foto); partes.push('🖼️ Icone do servidor trocado'); }
-      catch (e) { partes.push('⚠️ Icone nao deu: ' + e.message); }
-      const bannerLocal = path.join(__dirname, 'banners', 'anuncios.png');
-      const imagemBanner = fs.existsSync(bannerLocal) ? bannerLocal : foto;
-      try { await message.guild.setBanner(imagemBanner); partes.push('🎨 Banner do servidor trocado'); }
-      catch (e) { partes.push('ℹ️ Banner nao liberado (precisa de impulsos/nivel do servidor): ' + e.message); }
-      try { await message.guild.setSplash(imagemBanner); partes.push('✨ Splash do convite trocado'); }
-      catch (e) { partes.push('ℹ️ Splash nao liberado (precisa de impulsos): ' + e.message); }
-      return message.reply(partes.join('\n'));
+      return message.reply((await aplicarIconeServidor(message.guild)).join('\n'));
     }
 
     if (/(troca|trocar|muda|mudar|coloca|colocar|bota|botar).*(foto|perfil)|(foto|perfil).*(troca|trocar|muda|mudar)/.test(norm)) {
@@ -2024,20 +2370,66 @@ client.on('messageCreate', async (message) => {
       return;
     }
 
-    if (/organizar/.test(norm) && /servidor|discord|canais/.test(norm)) {
+    if ((/organizar/.test(norm) && /servidor|discord|canais|tudo/.test(norm)) || (cmd === 'embelezar' && !rest)) {
       if (!ehChefe(message)) return message.reply('Organizar o servidor eu so faco se o Pedrao_PH ou o Golem_Sinistro pedir.');
-      const status = await message.reply('Organizando o servidor inteiro, senhor. Segura ai que demora uns segundos...');
-      const feito = await organizarServidor(message);
-      return status.edit({ content: '', embeds: [embedSimples(COR.ok, '🏆 Servidor organizado', feito.length ? feito.join('\n') : 'Ja estava tudo no lugar, senhor.')] });
+      const status = await message.reply('🛠️ Organizando TUDO, senhor: estrutura, cargos, containers com banner, contagem, status da galera e icone. Segura ai...');
+      const passos = await organizarTudo(message, status);
+      const tudoOk = passos.every((p) => p.ok);
+      return status.edit({ content: '', embeds: [embedSimples(tudoOk ? COR.ok : COR.aviso || COR.ok,
+        '🏆 Servidor organizado (tudo num comando so)', resumirPassosOrganizar(passos))] });
     }
 
-    if (cmd === 'embelezar' && !rest) {
-      if (!ehChefe(message)) return message.reply('Embelezar o servidor eu so faco se o Pedrao_PH ou o Golem_Sinistro pedir.');
-      const status = await message.reply('Embelezando tudo, senhor: nomes, topicos, cargos coloridos e containers com banner...');
-      const mudados = await embelezarCanais(message);
-      return status.edit(mudados.length
-        ? { content: '', embeds: [embedSimples(COR.ok, '✨ Servidor embelezado', mudados.join('\n'))] }
-        : 'Nada precisou de mudanca, senhor. Ja ta tudo bonito.');
+    if (cmd === 'duo' || /^(procura|procurar|quero) duo\b/.test(norm)) {
+      const jogo = (cmd === 'duo' ? rest : content.replace(/^(procura|procurar|quero)\s+duo\s*(de\s+|pra\s+|para\s+)?/i, '')).trim();
+      if (!jogo) return message.reply('Duo de qual jogo, senhor? Manda `duo <jogo>`, tipo `duo Palworld`.');
+      return criarDuoMensagem(message, jogo.slice(0, 80));
+    }
+
+    if (cmd === 'nitro' && !rest) {
+      if (ehChefe(message)) {
+        const status = await message.reply('🔎 Conferindo se tem Nitro gratis rolando...');
+        const r = await verificarNitro(true);
+        if (r.novo) return status.edit('🎁 Achei promo nova e ja postei no canal de impulsos, senhor.');
+        if (r.promo) return status.edit('Nenhuma promo nova agora, senhor. Ultima conhecida: **' + String(r.promo.titulo || '').slice(0, 150) + '**\n' + r.promo.link);
+        return status.edit('Nenhuma promocao de Nitro gratis agora, senhor. To de olho a cada 6h e aviso se aparecer.');
+      }
+      const ultimo = lerUltimoNitro();
+      if (ultimo) return message.reply('🎁 Ultima promo de Nitro gratis que eu vi: **' + String(ultimo.titulo || '').slice(0, 150) + '**\n' + ultimo.link + '\nConfere se ainda ta valendo e, se resgatar, impulsiona a gente 💎');
+      return message.reply('Nenhuma promocao de Nitro gratis agora. To de olho e aviso no canal de impulsos se aparecer. 👀');
+    }
+
+
+    if (cmd === 'aniversario') {
+      if (!rest) {
+        const meu = aniversariosDados[message.author.id];
+        if (meu) return message.reply('🎂 Seu aniversario ta guardado: **' + String(meu.dia).padStart(2, '0') + '/' + String(meu.mes).padStart(2, '0') + '**. Te dou parabens no chat no dia, as 9h. Pra apagar: `aniversario apagar`.');
+        return message.reply('Manda `aniversario DD/MM`, tipo `aniversario 25/12`, que eu guardo e te dou parabens no dia. 🎂');
+      }
+      if (/^(apagar|remover|tirar|esquecer)$/.test(normTxt(rest))) {
+        delete aniversariosDados[message.author.id];
+        salvarAniversarios();
+        return message.reply('Apaguei seu aniversario da minha lista, senhor.');
+      }
+      const aniv = parseAniversario(rest);
+      if (!aniv) return message.reply('Data invalida, senhor. Usa `aniversario DD/MM`, tipo `aniversario 25/12`.');
+      aniversariosDados[message.author.id] = { dia: aniv.dia, mes: aniv.mes, nome: message.author.username, guildId: message.guild.id };
+      salvarAniversarios();
+      if (ehAniversarioHoje(aniv, new Date())) {
+        await postarParabens(message.guild, message.author.id, message.author.username).catch(() => {});
+        return message.reply('🎂 Guardado — e e HOJE! Parabens ja postado no chat!');
+      }
+      return message.reply('🎂 Guardado: **' + String(aniv.dia).padStart(2, '0') + '/' + String(aniv.mes).padStart(2, '0') + '**. No dia, as 9h, eu posto os parabens no chat.');
+    }
+
+    if (cmd === 'sugerir') {
+      if (!rest) return message.reply('Sugerir o que, senhor? Manda `sugerir <sua ideia>`.');
+      return criarSugestaoMensagem(message, rest.slice(0, 500));
+    }
+
+    if (cmd === 'status' || /quem (ta|esta) online/.test(norm)) {
+      for (const m of message.guild.members.cache.values()) registrarPresenca(m, m.presence);
+      const linhas = linhasStatusGalera(message.guild);
+      return message.reply({ embeds: [embedSimples(COR.status, '📡 STATUS DA GALERA', linhas.join('\n').slice(0, 3900))] });
     }
 
     if (cmd === 'impulsos' && !rest) {
@@ -2302,9 +2694,417 @@ function canalPorNome(guild, padrao) {
   return [...guild.channels.cache.values()].find((c) => c.type === 0 && padrao.test(normTxt(c.name))) || null;
 }
 
+// ===== v74: canal #status-da-galera (quem ta online / ultima vez) =====
+const presencaPath = path.join(__dirname, 'presenca.json');
+let presencaDados = {};
+try { presencaDados = JSON.parse(fs.readFileSync(presencaPath, 'utf8')) || {}; } catch (e) { presencaDados = {}; }
+let presencaSalvarTimer = null;
+function salvarPresenca() {
+  if (presencaSalvarTimer) return;
+  presencaSalvarTimer = setTimeout(() => {
+    presencaSalvarTimer = null;
+    try { fs.writeFileSync(presencaPath, JSON.stringify(presencaDados)); } catch (e) {}
+  }, 5000);
+  if (presencaSalvarTimer.unref) presencaSalvarTimer.unref();
+}
+function registrarPresenca(member, presence) {
+  if (!member || !member.user) return;
+  if (member.user.bot && member.id !== client.user.id) return;
+  const status = (presence && presence.status) || (member.presence && member.presence.status) || 'offline';
+  const atividades = ((presence && presence.activities) || (member.presence && member.presence.activities) || [])
+    .map((a) => ({ type: a.type, name: a.name, details: a.details, state: a.state }));
+  const at = extrairAtividade(atividades);
+  presencaDados[member.id] = atualizarRegistroPresenca(presencaDados[member.id],
+    { nome: member.displayName || member.user.username, status, jogo: at.jogo }, new Date().toISOString());
+  salvarPresenca();
+}
+function membrosParaStatus(guild) {
+  return [...guild.members.cache.values()].map((m) => ({
+    id: m.id,
+    nome: m.displayName || m.user.username,
+    bot: !!m.user.bot,
+    status: (m.presence && m.presence.status) || 'offline',
+    atividades: ((m.presence && m.presence.activities) || [])
+      .map((a) => ({ type: a.type, name: a.name, details: a.details, state: a.state })),
+  }));
+}
+function linhasStatusGalera(guild) {
+  const st = montarStatusGalera(membrosParaStatus(guild), presencaDados,
+    { golemId: client.user && client.user.id, agora: Date.now(), limite: 25 });
+  return montarLinhasStatus(st, { presencasAtivas, agora: Date.now() });
+}
+async function garantirCanalStatus(guild) {
+  let canal = [...guild.channels.cache.values()].find((c) => c.type === 0 &&
+    nomeLimpoCanal(c.name) === 'status-da-galera') || null;
+  if (!canal) {
+    const cat = [...guild.channels.cache.values()].find((c) => c.type === 4 &&
+      CATEGORIAS_V72[1].sinonimos.includes(nomeLimpoCanal(c.name)));
+    canal = await guild.channels.create({
+      name: '📡・status-da-galera', type: 0,
+      topic: '📡 Quem ta online, jogando o que, e quando foi a ultima vez de quem ta offline. Atualiza sozinho. ✨',
+      parent: cat ? cat.id : undefined,
+      permissionOverwrites: [
+        { id: guild.roles.everyone.id, deny: [PermissionFlagsBits.SendMessages] },
+        { id: client.user.id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ManageMessages] },
+      ],
+    }).catch((e) => { console.error('[STATUS] Nao criei #status-da-galera:', e.message); return null; });
+    if (canal) console.log('[STATUS] Canal #status-da-galera criado.');
+    return canal;
+  }
+  // Ja existe: garante somente-leitura pros membros (sem apagar o resto).
+  try {
+    const atual = canal.permissionOverwrites.cache.get(guild.roles.everyone.id);
+    if (!atual || !atual.deny.has(PermissionFlagsBits.SendMessages)) {
+      await canal.permissionOverwrites.edit(guild.roles.everyone.id,
+        { SendMessages: false }, { reason: 'Status da galera: somente leitura' });
+    }
+  } catch (e) { console.error('[STATUS] permissao somente-leitura:', e.message); }
+  return canal;
+}
+const msgStatusPorGuild = new Map();
+const ultimoStatusEm = new Map();
+const statusAgendado = new Map();
+async function atualizarCanalStatus(guild, forcar) {
+  if (!instanciaAtiva || !guild) return; // reserva nunca edita o canal
+  const agora = Date.now();
+  if (!forcar && agora - (ultimoStatusEm.get(guild.id) || 0) < 30000) return; // throttle 30s
+  ultimoStatusEm.set(guild.id, agora);
+  try {
+    const canal = await garantirCanalStatus(guild);
+    if (!canal) return;
+    const linhas = linhasStatusGalera(guild);
+    const container = montarContainer('📡 STATUS DA GALERA', linhas, [], 'GOLEM-STATUS', COR.status, null, null);
+    const embed = embedSimples(COR.status, '📡 STATUS DA GALERA', 'GOLEM-STATUS\n' + linhas.join('\n').slice(0, 3800));
+    let msg = msgStatusPorGuild.get(guild.id) || null;
+    if (!msg) {
+      const msgs = await canal.messages.fetch({ limit: 50 }).catch(() => null);
+      if (msgs) msg = [...msgs.values()].find((m) => m.author.id === client.user.id &&
+        ((m.content || '') + JSON.stringify(m.components || []) +
+          (m.embeds || []).map((e) => (e.title || '') + (e.description || '')).join(' ')).includes('GOLEM-STATUS')) || null;
+    }
+    if (msg) {
+      try {
+        msg = await msg.edit({ content: '', embeds: [], components: [container], flags: MessageFlags.IsComponentsV2 });
+      } catch (e) {
+        try { msg = await msg.edit({ content: '', components: [], embeds: [embed] }); }
+        catch (e2) { await msg.delete().catch(() => {}); msg = null; }
+      }
+    }
+    if (!msg) {
+      msg = await enviarContainer(canal, container, embed, null);
+      if (msg && msg.pin) await msg.pin().catch(() => {});
+    }
+    if (msg) msgStatusPorGuild.set(guild.id, msg);
+  } catch (e) { console.error('[STATUS] atualizar canal:', e.message); }
+}
+function agendarAtualizarStatus(guild) {
+  if (!instanciaAtiva || !guild || statusAgendado.has(guild.id)) return;
+  const espera = Math.max(1000, 30000 - (Date.now() - (ultimoStatusEm.get(guild.id) || 0)));
+  const t = setTimeout(() => { statusAgendado.delete(guild.id); atualizarCanalStatus(guild, true); }, espera);
+  if (t.unref) t.unref();
+  statusAgendado.set(guild.id, t);
+}
+async function iniciarStatusGalera() {
+  if (!instanciaAtiva) return;
+  for (const guild of client.guilds.cache.values()) {
+    try { await guild.members.fetch(); } catch (e) { /* cache parcial serve */ }
+    for (const m of guild.members.cache.values()) registrarPresenca(m, m.presence);
+    await atualizarCanalStatus(guild, true);
+  }
+}
+client.on('presenceUpdate', (antes, depois) => {
+  try {
+    if (!depois || !depois.guild || !depois.member) return;
+    if (!instanciaAtiva) return; // reserva nao registra nem edita (principal faz)
+    registrarPresenca(depois.member, depois);
+    agendarAtualizarStatus(depois.guild);
+  } catch (e) { console.error('[STATUS] presenceUpdate:', e.message); }
+});
+setInterval(() => {
+  if (!instanciaAtiva) return;
+  for (const guild of client.guilds.cache.values()) atualizarCanalStatus(guild, true);
+}, 5 * 60 * 1000);
+
+// ===== v74: aviso de Nitro gratis + procurar duo (runtime) =====
+const nitroPath = path.join(__dirname, 'ultimo-nitro.txt');
+const duosPath = path.join(__dirname, 'duos.json');
+let duosAbertos = {};
+try { duosAbertos = JSON.parse(fs.readFileSync(duosPath, 'utf8')) || {}; } catch (e) { duosAbertos = {}; }
+function salvarDuos() { try { fs.writeFileSync(duosPath, JSON.stringify(duosAbertos)); } catch (e) {} }
+function lerUltimoNitro() {
+  try { return JSON.parse(fs.readFileSync(nitroPath, 'utf8')); } catch (e) { return null; }
+}
+const FEEDS_NITRO = [
+  'https://news.google.com/rss/search?q=' + encodeURIComponent('"Discord Nitro" grátis') + '&hl=pt-BR&gl=BR&ceid=BR:pt-419',
+  'https://news.google.com/rss/search?q=' + encodeURIComponent('"Discord Nitro" free promotion') + '&hl=en-US&gl=US&ceid=US:en',
+];
+async function buscarPromosNitro() {
+  const itens = [];
+  const vistos = new Set();
+  for (const url of FEEDS_NITRO) {
+    try {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 15000);
+      const r = await fetch(url, { signal: ctrl.signal, headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' } });
+      clearTimeout(timer);
+      if (!r.ok) { console.log('[NITRO] Feed respondeu HTTP ' + r.status); continue; }
+      for (const item of parseRssItens(await r.text())) {
+        if (!vistos.has(item.link)) { vistos.add(item.link); itens.push(item); }
+      }
+    } catch (e) { console.log('[NITRO] Falha buscando feed:', e.message); }
+  }
+  return itens;
+}
+async function postarAvisoNitro(guild, promo) {
+  const destino = canalPorNome(guild, /impulsos/) || canalPorNome(guild, /anuncios/) ||
+    canalPorNome(guild, /chat-general|chat-geral/);
+  if (!destino) return false;
+  const banner = await garantirBanner('impulsos');
+  const quando = new Date(promo.data).toLocaleDateString('pt-BR');
+  const linhas = [
+    'Parece que ta rolando **Nitro gratis**! 👀 Corre que promocao assim some rapido.',
+    '📰 **' + promo.titulo.slice(0, 200) + '**' + (promo.fonte ? ' (' + promo.fonte + ', ' + quando + ')' : ' (' + quando + ')'),
+    '1️⃣ Abre o link e confere as regras da promocao. 2️⃣ Resgata o Nitro na sua conta. 3️⃣ Com Nitro voce ganha **2 impulsos**: usa eles aqui no **Servidor de Live** 💎',
+    '💎 Impulsionando voce ganha cargo **💎 Impulsionador**, **4x XP** e chat exclusivo. Manda `impulsos` pra ver tudo.',
+    '-# Aviso automatico de noticia publica; confere no link se a promocao ainda ta valendo antes de qualquer coisa.',
+  ];
+  const embed = embedSimples(COR.nitro, '🎁 Nitro gratis na area?!', linhas.join('\n'));
+  embed.setURL(promo.link);
+  await enviarContainer(destino,
+    montarContainer('🎁 Nitro gratis na area?!', linhas,
+      [{ label: '📰 Ver a promocao', url: promo.link, emoji: '🎁' }],
+      'GOLEM-CONTAINER:nitro', COR.nitro, null, banner),
+    embed, banner, { content: '@here 🎁 **Nitro gratis?!**', allowedMentions: { parse: ['everyone'] } });
+  return true;
+}
+let checandoNitro = false;
+async function verificarNitro(forcar) {
+  if (!instanciaAtiva || checandoNitro) return { promo: lerUltimoNitro(), novo: false };
+  checandoNitro = true;
+  try {
+    const ultimo = lerUltimoNitro();
+    const itens = await buscarPromosNitro();
+    const promo = escolherPromoNitro(itens, ultimo && ultimo.link, Date.now());
+    if (!promo) {
+      console.log('[NITRO] Nenhuma promo nova de Nitro gratis (' + itens.length + ' noticias olhadas).');
+      return { promo: ultimo, novo: false };
+    }
+    console.log('[NITRO] Promo nova: ' + promo.titulo + ' | ' + promo.link);
+    let postou = false;
+    for (const guild of client.guilds.cache.values()) {
+      if (await postarAvisoNitro(guild, promo).catch((e) => { console.error('[NITRO]', e.message); return false; })) postou = true;
+    }
+    const registro = { link: promo.link, titulo: promo.titulo, data: promo.data, fonte: promo.fonte || '', vistoEm: Date.now() };
+    try { fs.writeFileSync(nitroPath, JSON.stringify(registro)); } catch (e) {}
+    return { promo: registro, novo: postou };
+  } catch (e) {
+    console.error('[NITRO] Erro na checagem:', e.message);
+    return { promo: lerUltimoNitro(), novo: false, erro: e.message };
+  } finally { checandoNitro = false; }
+}
+let timerNitro = null;
+function agendarChecagemNitro(esperaMs) {
+  if (timerNitro) return;
+  timerNitro = setTimeout(() => { timerNitro = null; if (instanciaAtiva) verificarNitro(false); }, esperaMs);
+}
+if (!SO_PC) {
+  setInterval(() => { if (instanciaAtiva) verificarNitro(false); }, 6 * 60 * 60 * 1000); // vigia a cada 6h
+  agendarChecagemNitro(2 * 60 * 1000);
+}
+// --- Procurar duo ---
+function embedDuo(duo, expirado) {
+  const lista = duo.participantes.length
+    ? duo.participantes.map((p, i) => (i + 1) + '. <@' + p.id + '>').join('\n')
+    : 'Ninguem (cancelado)';
+  return embedSimples(expirado ? 0x95a5a6 : COR.duo,
+    (expirado ? '⌛ Duo expirado: ' : '🎮 Procurando duo: ') + duo.jogo,
+    '**Quem chamou:** <@' + duo.criadorId + '>\n**Participantes (' + duo.participantes.length + '):**\n' + lista +
+    (expirado ? '\n\nEsse chamado ja fechou. Manda `duo <jogo>` pra abrir outro.'
+      : '\n\nClica em **Quero jogar** pra entrar. Fecha <t:' + Math.floor(duo.expiraEm / 1000) + ':R>.'));
+}
+function botoesDuo(duo, expirado) {
+  return [new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId('duo:join:' + duo.id).setLabel('Quero jogar').setEmoji('🎮')
+      .setStyle(ButtonStyle.Success).setDisabled(!!expirado),
+    new ButtonBuilder().setCustomId('duo:leave:' + duo.id).setLabel('Sair').setEmoji('🚪')
+      .setStyle(ButtonStyle.Secondary).setDisabled(!!expirado),
+  )];
+}
+async function atualizarMsgDuo(duo, expirado) {
+  try {
+    const guild = client.guilds.cache.get(duo.guildId);
+    const canal = guild && guild.channels.cache.get(duo.channelId);
+    if (!canal) return;
+    const msg = await canal.messages.fetch(duo.id).catch(() => null);
+    if (msg) await msg.edit({ embeds: [embedDuo(duo, expirado)], components: botoesDuo(duo, expirado) }).catch(() => {});
+  } catch (e) { console.error('[DUO]', e.message); }
+}
+async function expirarDuos() {
+  const removidos = limparDuosExpirados(duosAbertos, Date.now());
+  if (!removidos.length) return;
+  salvarDuos();
+  for (const duo of removidos) await atualizarMsgDuo(duo, true);
+}
+function reativarDuos() {
+  // Sobrevive restart: duos.json guarda os abertos; botoes sao stateless
+  // (customId carrega o id da mensagem) e a expiracao volta a ser vigiada.
+  expirarDuos().catch(() => {});
+  console.log('[DUO] ' + Object.keys(duosAbertos).length + ' duo(s) aberto(s) reativado(s).');
+}
+if (!SO_PC) setInterval(() => { if (instanciaAtiva) expirarDuos().catch(() => {}); }, 5 * 60 * 1000);
+async function criarDuoMensagem(message, jogo) {
+  await expirarDuos().catch(() => {});
+  if (!podeAbrirDuo(duosAbertos, message.author.id, Date.now())) {
+    return message.reply('Voce ja tem um chamado de duo aberto, senhor. Espera ele fechar (2h) ou sai dele no botao **Sair**.');
+  }
+  const destino = canalPorNome(message.guild, /conteudo|jogos-que/) ||
+    canalPorNome(message.guild, /sugestoes/) || canalPorNome(message.guild, /palworld/) || message.channel;
+  const msg = await destino.send({ embeds: [embedSimples(COR.duo, '🎮 Procurando duo: ' + jogo, 'Montando o chamado...')] });
+  const duo = criarDuo({ id: msg.id, guildId: message.guild.id, channelId: destino.id, jogo,
+    criadorId: message.author.id, criadorNome: message.author.username, agora: Date.now() });
+  duosAbertos[duo.id] = duo;
+  salvarDuos();
+  await msg.edit({ embeds: [embedDuo(duo, false)], components: botoesDuo(duo, false) }).catch(() => {});
+  setTimeout(() => { if (instanciaAtiva) expirarDuos().catch(() => {}); }, DUO_DURACAO_MS + 1000);
+  if (destino.id !== message.channel.id) {
+    return message.reply('🎮 Chamado de duo de **' + jogo + '** postado no <#' + destino.id + '>. Quem quiser clica em **Quero jogar** la.');
+  }
+  return null;
+}
+
+// --- v74b: contagem de membros (canal de voz travado) ---
+const contagemEstado = new Map(); // guildId -> {ultimoRenameEm, timer}
+async function atualizarContagemMembros(guild) {
+  if (!guild || !instanciaAtiva) return;
+  try {
+    let canal = [...guild.channels.cache.values()].find((c) => c.type === 2 && ehCanalContagem(c.name));
+    const total = guild.memberCount || 0;
+    if (!canal) {
+      const catRecepcao = [...guild.channels.cache.values()].find((c) => c.type === 4 &&
+        CATEGORIAS_V72[0].sinonimos.includes(nomeLimpoCanal(c.name)));
+      canal = await guild.channels.create({ name: nomeCanalContagem(total), type: 2,
+        parent: catRecepcao ? catRecepcao.id : undefined,
+        permissionOverwrites: [{ id: guild.roles.everyone.id,
+          deny: [PermissionFlagsBits.Connect], allow: [PermissionFlagsBits.ViewChannel] }] }).catch(() => null);
+      if (canal) {
+        contagemEstado.set(guild.id, { ultimoRenameEm: Date.now(), timer: null });
+        console.log('[CONTAGEM] Canal de contagem criado: ' + canal.name);
+      }
+      return;
+    }
+    const estado = contagemEstado.get(guild.id) || { ultimoRenameEm: 0, timer: null };
+    const decisao = decidirRenomeContagem(
+      { ultimoRenameEm: estado.ultimoRenameEm, nomeAtual: canal.name }, total, Date.now());
+    if (decisao.acao === 'renomear') {
+      estado.ultimoRenameEm = Date.now();
+      contagemEstado.set(guild.id, estado);
+      await canal.setName(decisao.nomeNovo).catch((e) => console.error('[CONTAGEM]', e.message));
+    } else if (decisao.acao === 'agendar' && !estado.timer) {
+      estado.timer = setTimeout(() => {
+        estado.timer = null;
+        if (instanciaAtiva) atualizarContagemMembros(guild).catch(() => {});
+      }, decisao.esperaMs + 1000);
+      contagemEstado.set(guild.id, estado);
+      console.log('[CONTAGEM] Rename agrupado pra daqui a ' + Math.ceil(decisao.esperaMs / 1000) + 's (rate limit).');
+    }
+  } catch (e) { console.error('[CONTAGEM]', e.message); }
+}
+// --- v74b: aniversarios ---
+const aniversariosPath = path.join(__dirname, 'aniversarios.json');
+const aniversarioUltimoPath = path.join(__dirname, 'aniversarios-ultimo.txt');
+let aniversariosDados = {};
+try { aniversariosDados = JSON.parse(fs.readFileSync(aniversariosPath, 'utf8')) || {}; } catch (e) { aniversariosDados = {}; }
+function salvarAniversarios() { try { fs.writeFileSync(aniversariosPath, JSON.stringify(aniversariosDados)); } catch (e) {} }
+async function postarParabens(guild, userId, nome) {
+  const geral = canalPorNome(guild, /chat-general|chat-geral/);
+  if (!geral) return;
+  const banner = await garantirBanner('boas-vindas');
+  await geral.send('<@' + userId + '>').catch(() => {});
+  await enviarContainer(geral,
+    montarContainer('🎂 Feliz aniversario!',
+      ['Hoje e aniversario de <@' + userId + '>! 🎉🎈',
+       'Parabens, muita saude, loot bom e live cheia pra voce! 🥳',
+       '-# Quer o seu aqui tambem? Manda `aniversario DD/MM` que eu guardo.'],
+      [], null, COR.aniversario, null, banner),
+    embedSimples(COR.aniversario, '🎂 Feliz aniversario!', 'Hoje e aniversario de <@' + userId + '>! 🎉 Parabens!'),
+    banner).catch(() => {});
+}
+async function verificarAniversarios() {
+  if (!instanciaAtiva) return;
+  const agora = new Date();
+  if (agora.getHours() < 9) return; // parabens a partir das 9h
+  const hoje = chaveDia(agora);
+  let ultimo = '';
+  try { ultimo = fs.readFileSync(aniversarioUltimoPath, 'utf8').trim(); } catch (e) {}
+  if (ultimo === hoje) return;
+  try { fs.writeFileSync(aniversarioUltimoPath, hoje); } catch (e) {}
+  const aniversariantes = aniversariantesDoDia(aniversariosDados, agora);
+  for (const guild of client.guilds.cache.values()) {
+    for (const a of aniversariantes) await postarParabens(guild, a.id, a.nome).catch(() => {});
+    // Aniversario do servidor
+    if (guild.createdAt && ehAniversarioHoje(
+        { dia: guild.createdAt.getDate(), mes: guild.createdAt.getMonth() + 1 }, agora)) {
+      const anos = agora.getFullYear() - guild.createdAt.getFullYear();
+      const geral = canalPorNome(guild, /chat-general|chat-geral/);
+      if (geral && anos > 0) {
+        const banner = await garantirBanner('boas-vindas');
+        await enviarContainer(geral,
+          montarContainer('🎂 Aniversario do servidor!',
+            ['Hoje o **Servidor de Live** faz **' + anos + ' ano(s)**! 🎉',
+             'Obrigado a todo mundo que faz parte dessa bagunca boa. ❤️',
+             '-# Membros: **' + (guild.memberCount || '?') + '**'],
+            [], null, COR.aniversario, null, banner),
+          embedSimples(COR.aniversario, '🎂 Aniversario do servidor!',
+            'Hoje o **Servidor de Live** faz **' + anos + ' ano(s)**! 🎉 Obrigado a todo mundo!'),
+          banner).catch(() => {});
+      }
+    }
+  }
+  if (aniversariantes.length) console.log('[ANIVERSARIO] Parabens postados: ' + aniversariantes.map((a) => a.nome).join(', '));
+}
+if (!SO_PC) setInterval(() => { if (instanciaAtiva) verificarAniversarios().catch(() => {}); }, 60 * 1000);
+// --- v74b: sugestoes com votacao ---
+const sugestoesPath = path.join(__dirname, 'sugestoes.json');
+let sugestoesDados = {};
+try { sugestoesDados = JSON.parse(fs.readFileSync(sugestoesPath, 'utf8')) || {}; } catch (e) { sugestoesDados = {}; }
+function salvarSugestoes() { try { fs.writeFileSync(sugestoesPath, JSON.stringify(sugestoesDados)); } catch (e) {} }
+const sugestaoCooldown = new Map();
+function embedSugestao(sug) {
+  const c = contagemVotos(sug);
+  return embedSimples(COR.sugestao, '💡 Sugestao',
+    '**' + sug.texto + '**\n\nSugerido por <@' + sug.autorId + '>\n👍 **' + c.sim + '**  •  👎 **' + c.nao +
+    '**\n-# Vota nos botoes. Clicar de novo retira, clicar no outro troca.');
+}
+function botoesSugestao(sug) {
+  const c = contagemVotos(sug);
+  return [new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId('sug:sim:' + sug.id).setLabel('👍 ' + c.sim).setStyle(ButtonStyle.Success),
+    new ButtonBuilder().setCustomId('sug:nao:' + sug.id).setLabel('👎 ' + c.nao).setStyle(ButtonStyle.Danger),
+  )];
+}
+async function criarSugestaoMensagem(message, texto) {
+  const agora = Date.now();
+  if (agora - (sugestaoCooldown.get(message.author.id) || 0) < 5 * 60 * 1000) {
+    return message.reply('Calma, senhor: uma sugestao a cada 5 minutos pra nao floodar. 💡');
+  }
+  sugestaoCooldown.set(message.author.id, agora);
+  const destino = canalPorNome(message.guild, /sugestoes/) || message.channel;
+  const msg = await destino.send({ embeds: [embedSimples(COR.sugestao, '💡 Sugestao', 'Montando...')] });
+  const sug = criarSugestao({ id: msg.id, guildId: message.guild.id, channelId: destino.id,
+    autorId: message.author.id, autorNome: message.author.username, texto, agora });
+  sugestoesDados[sug.id] = sug;
+  salvarSugestoes();
+  await msg.edit({ embeds: [embedSugestao(sug)], components: botoesSugestao(sug) }).catch(() => {});
+  if (destino.id !== message.channel.id) {
+    return message.reply('💡 Sugestao postada no <#' + destino.id + '> pra galera votar.');
+  }
+  return null;
+}
+
 if (!SO_PC) {
   client.on('guildMemberAdd', async (member) => {
     if (!instanciaAtiva) return;
+    atualizarContagemMembros(member.guild).catch(() => {});
     const novato = member.guild.roles.cache.find((r) => /novato/.test(normTxt(r.name)));
     if (novato) member.roles.add(novato).catch(() => {});
     const geral = canalPorNome(member.guild, /chat-general|chat-geral/);
@@ -2327,6 +3127,7 @@ if (!SO_PC) {
   });
   client.on('guildMemberRemove', async (member) => {
     if (!instanciaAtiva) return;
+    atualizarContagemMembros(member.guild).catch(() => {});
     const log = canalPorNome(member.guild, /so-para-adm|so para adm/);
     if (log) log.send('📤 **' + member.user.username + '** saiu do servidor.').catch(() => {});
     // v73: despedida simples no chat (desliga com DESPEDIDA=off no bot-config.txt)
@@ -2535,7 +3336,11 @@ client.on('interactionCreate', async (interaction) => {
   }
   if (interaction.isChatInputCommand()) {
     const cmd = interaction.commandName;
-    const texto = cmd === 'tocar' ? 'tocar ' + interaction.options.getString('musica') : cmd;
+    const texto = cmd === 'tocar' ? 'tocar ' + interaction.options.getString('musica')
+      : cmd === 'duo' ? 'duo ' + (interaction.options.getString('jogo') || '')
+      : cmd === 'aniversario' ? 'aniversario ' + (interaction.options.getString('data') || '')
+      : cmd === 'sugerir' ? 'sugerir ' + (interaction.options.getString('texto') || '')
+      : cmd === 'organizar' ? 'organizar servidor' : cmd;
     await interaction.deferReply().catch(() => {});
     const falsa = {
       author: interaction.user, member: interaction.member, guild: interaction.guild,
@@ -2614,9 +3419,40 @@ client.on('interactionCreate', async (interaction) => {
         return interaction.editReply(msg ? msg.slice(0, 1900) : 'Nao achei promocao boa agora. Tenta mais tarde.');
       }
       if (escolha === 'ajuda') {
-        return interaction.reply({ content: '🎵 **Musica:** `tocar <nome/link>`, `cola uma playlist de <artista>`, `ver a playlist`, `tira a numero X`, `da preferencia pra X`, `pular`, `pausar`, `parar`\n🎮 **Servidor:** `regras`, `ranking`, `promocoes`, `enquete Pergunta? | opcao 1 | opcao 2`\n💬 **Conversa:** me chama pelo nome ou marca @Golem.\nSo quem pediu a musica pode pular/pausar/parar ela.', ephemeral: true });
+        return interaction.reply({ content: '🎵 **Musica:** `tocar <nome/link>`, `cola uma playlist de <artista>`, `ver a playlist`, `tira a numero X`, `da preferencia pra X`, `pular`, `pausar`, `parar`\n🎮 **Servidor:** `regras`, `ranking`, `promocoes`, `duo <jogo>`, `nitro`, `impulsos`, `aniversario DD/MM`, `sugerir <texto>`, `status` (quem ta online), `organizar servidor` (chefes: faz TUDO num comando so — estrutura, cargos, containers, contagem, status e icone), `enquete Pergunta? | opcao 1 | opcao 2`\n💬 **Conversa:** me chama pelo nome ou marca @Golem.\nSo quem pediu a musica pode pular/pausar/parar ela.', ephemeral: true });
       }
     } catch (e) { console.error('[MENU]', e.message); }
+    return;
+  }
+
+  if (interaction.isButton() && interaction.customId.startsWith('duo:')) {
+    const partes = interaction.customId.split(':');
+    const acao = partes[1];
+    const duoId = partes.slice(2).join(':');
+    if (!duosAbertos[duoId]) { try { duosAbertos = JSON.parse(fs.readFileSync(duosPath, 'utf8')) || {}; } catch (e) {} }
+    const user = { id: interaction.user.id, nome: interaction.user.username };
+    const r = acao === 'join' ? entrarDuo(duosAbertos, duoId, user, Date.now())
+      : sairDuo(duosAbertos, duoId, user.id);
+    if (!r.ok) {
+      const textos = { 'nao-encontrado': 'Esse chamado de duo ja fechou.', 'expirado': 'Esse duo ja expirou. Manda `duo <jogo>` pra abrir outro.',
+        'ja-esta': 'Voce ja ta nesse duo, senhor.', 'nao-estava': 'Voce nao tava nesse duo.' };
+      if (r.motivo === 'expirado' && r.duo) { delete duosAbertos[duoId]; salvarDuos(); atualizarMsgDuo(r.duo, true); }
+      return interaction.reply({ content: textos[r.motivo] || 'Nao deu.', ephemeral: true });
+    }
+    salvarDuos();
+    await interaction.update({ embeds: [embedDuo(r.duo, !!r.cancelado)], components: botoesDuo(r.duo, !!r.cancelado) }).catch(() => {});
+    return;
+  }
+
+  if (interaction.isButton() && interaction.customId.startsWith('sug:')) {
+    const partes = interaction.customId.split(':');
+    const voto = partes[1];
+    const sugId = partes.slice(2).join(':');
+    if (!sugestoesDados[sugId]) { try { sugestoesDados = JSON.parse(fs.readFileSync(sugestoesPath, 'utf8')) || {}; } catch (e) {} }
+    const r = votarSugestao(sugestoesDados, sugId, interaction.user.id, voto);
+    if (!r.ok) return interaction.reply({ content: 'Essa sugestao ja fechou ou sumiu.', ephemeral: true });
+    salvarSugestoes();
+    await interaction.update({ embeds: [embedSugestao(r.sug)], components: botoesSugestao(r.sug) }).catch(() => {});
     return;
   }
   if (!interaction.isButton() || !interaction.customId.startsWith('mus_')) return;
@@ -2766,6 +3602,11 @@ async function assumirComoPrincipal(motivo) {
   await baterHeartbeat();
   if (canalControle && !jaAnunciouPrincipal) { jaAnunciouPrincipal = true; canalControle.send('✅ Golem v' + VERSAO_ATUAL + ' assumiu no PC **' + NOME_PC + '** (' + motivo + ').').catch(() => {}); }
   iniciarSyncEstado();
+  try { reativarDuos(); } catch (e) {}
+  try { agendarChecagemNitro(60 * 1000); } catch (e) {}
+  try { for (const g of client.guilds.cache.values()) atualizarContagemMembros(g); } catch (e) {}
+  try { setTimeout(() => { if (instanciaAtiva) verificarAniversarios(); }, 45 * 1000); } catch (e) {}
+  try { iniciarStatusGalera(); } catch (e) {}
 }
 // v71: trava de versao. Sinal = heartbeat/estado de OUTRO PC {pc, versao, ts}.
 // Versao maior vista ha <=10min: este PC (desatualizado) NAO vira principal,
@@ -2806,6 +3647,7 @@ async function iniciarRevezamento() {
     console.log('[REVEZAMENTO] Sem canal de controle: rodando como principal (fail-open).');
     instanciaAtiva = true; definirPresenca();
     iniciarSyncEstado();
+    try { iniciarStatusGalera(); } catch (e) {}
     return;
   }
   const ultimo = await ultimoHeartbeat();
@@ -2899,6 +3741,7 @@ function coletarEstado() {
     ultimoMeme: ultimoMemeAtual || lerArquivoTexto(path.join(__dirname, 'ultimo-meme.txt')),
     promocoesUltimo: lerArquivoTexto(promoStatePath),
     cortesPostados: lerArquivoJson(CORTES_POSTADOS, []),
+    presenca: (typeof presencaDados === 'object' && presencaDados) ? presencaDados : {},
   };
 }
 async function acharMsgEstado() {
@@ -2920,7 +3763,7 @@ async function publicarEstado() {
     // v69: hash sem timestamps/posicao; igual ao ultimo = nao publica
     const hashBase = JSON.stringify({ xp: estado.xp, filaAtual: estado.fila && estado.fila.current && estado.fila.current.url,
       fila: estado.fila && (estado.fila.queue || []).map((t) => t.url), meme: estado.ultimoMeme,
-      promo: estado.promocoesUltimo, cortes: estado.cortesPostados });
+      promo: estado.promocoesUltimo, cortes: estado.cortesPostados, presenca: estado.presenca });
     const hash = require('crypto').createHash('sha1').update(hashBase).digest('hex');
     if (hash === ultimoHashEstado) { console.log('[SYNC] Estado igual ao ultimo publicado; nao republico.'); return; }
     const anexo = { attachment: Buffer.from(JSON.stringify(estado), 'utf8'), name: 'estado.json' };
@@ -3021,6 +3864,12 @@ async function baixarEMesclarEstado() {
     const promoLocal = lerArquivoTexto(promoStatePath);
     if (remoto.promocoesUltimo && String(remoto.promocoesUltimo) > promoLocal) {
       try { fs.writeFileSync(promoStatePath, String(remoto.promocoesUltimo)); } catch (e) {}
+    }
+    // Presencas (v74): mescla por pessoa, ultimoOnline mais novo vence.
+    // Peer antigo nao manda o campo: nada muda. Campo extra e ignorado por ele.
+    if (remoto.presenca && typeof remoto.presenca === 'object') {
+      presencaDados = mesclarPresenca(presencaDados, remoto.presenca);
+      try { fs.writeFileSync(presencaPath, JSON.stringify(presencaDados)); } catch (e) {}
     }
     console.log('[SYNC] Mescla pronta. Arquivos locais continuam como backup.');
   } catch (e) {
@@ -3127,7 +3976,32 @@ async function aplicarAtualizacao(man) {
   setTimeout(() => process.exit(0), 500);
 }
 
-client.login(TOKEN).catch((err) => {
+// v74: Presence Intent precisa estar ligada no Developer Portal
+// (discord.com/developers > Golem > Bot > Presence Intent). Se estiver
+// desligada, o login com a intent e recusado (DisallowedIntents) — ai
+// reloga SEM presencas pra nao ficar sem bot, e avisa no console/canal.
+async function loginComFallbackPresenca() {
+  try {
+    await client.login(TOKEN);
+  } catch (err) {
+    if (!ehErroIntentsNaoPermitidas(err)) throw err;
+    presencasAtivas = false;
+    console.error('[STATUS] Presence Intent DESLIGADA no Developer Portal: login com presencas recusado.');
+    console.error('[STATUS] Liga em discord.com/developers > aplicacao Golem > Bot > Presence Intent, salva e reinicia o Golem.');
+    console.error('[STATUS] Subindo SEM presencas por enquanto (musica e o resto funcionam; #status-da-galera fica sem dados).');
+    try { client.destroy(); } catch (e) {}
+    try {
+      if (client.options.intents && client.options.intents.remove) {
+        client.options.intents.remove(GatewayIntentBits.GuildPresences);
+      } else {
+        client.options.intents = intentsSemPresenca(client.options.intents, GatewayIntentBits.GuildPresences);
+      }
+    } catch (e) { console.error('[STATUS] nao consegui tirar a intent:', e.message); }
+    client.token = TOKEN; // destroy() limpa o token
+    await client.login(TOKEN);
+  }
+}
+loginComFallbackPresenca().catch((err) => {
   console.error('[ERRO LOGIN] Nao foi possivel autenticar o bot:', err.message);
   process.exit(1);
 });
