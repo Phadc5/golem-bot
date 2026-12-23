@@ -1,5 +1,5 @@
 {
-  "versao": 72,
+  "versao": 73,
   "url": "https://raw.githubusercontent.com/Phadc5/golem-bot/main/index.js",
-  "notas": "Servidor bonito: organizacao por categorias, containers, beneficios de impulso. Motor de musica identico a v64."
+  "notas": "Enfeites: banners, cargos coloridos e de nivel, topicos, boas-vindas com botoes, status girando."
 }
