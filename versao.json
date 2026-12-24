@@ -1,1 +1,6 @@
-{"versao": 78, "arquivo": "index.js"}
+{
+  "versao": 78,
+  "arquivo": "index.js",
+  "notas": "Convites rastreados por rede, servidor quieto no boot e atualizacao obrigatoria entre PCs.",
+  "novidades": "### ✨ O que chegou na v78\n\n- 📨 **Convites rastreados por rede**: convites separados para Twitch, TikTok, YouTube e Discord, com ranking de quem mais trouxe gente, XP por convite e cargos de recrutador por marco.\n- 🧹 **Servidor quieto no boot**: nada de reorganizar canais ou cargos sozinho ao ligar — o visual só se atualiza quando um chefe pede.\n- 🔄 **Atualização obrigatória entre PCs**: se um computador ficar numa versão antiga, ele se atualiza sozinho antes de assumir o comando, para os dois nunca brigarem de versão."
+}
