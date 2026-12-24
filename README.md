@@ -1,5 +1,13 @@
 <div align="center">
 
+<img src="banners/banner-golem-servidor.svg" alt="Quer um Golem para o seu servidor? Eu faço o seu bot do seu jeito, com a sua personalidade e a cara do seu servidor. Fala comigo no Discord: Pedrão_PH" width="920">
+
+</div>
+
+---
+
+<div align="center">
+
 # 🔴🟣 GOLEM BOT 🟣🔴
 
 ### 🤖 O bot do Servidor de Live — música, conversa, comunidade e administração num bot só
