@@ -1,0 +1,68 @@
+name: Atualizar pagina sozinho
+
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+  push:
+    paths:
+      - "versao.json"
+
+permissions:
+  contents: write
+
+concurrency: atualizar-pagina
+
+jobs:
+  atualizar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Regenerar novidades a partir do manifesto
+        run: |
+          python3 - <<'PYEOF'
+          # Robo de pagina do Golem Bot: regenera a secao de novidades do
+          # README a partir do versao.json (campos versao, notas, novidades).
+          import json, re
+
+          INICIO = "<!-- AUTO:NOVIDADES:INICIO -->"
+          FIM = "<!-- AUTO:NOVIDADES:FIM -->"
+
+          with open("versao.json", encoding="utf-8") as f:
+              manifesto = json.load(f)
+          versao = manifesto.get("versao", "?")
+          novidades = (manifesto.get("novidades") or "").strip()
+          if not novidades:
+              notas = (manifesto.get("notas") or "").strip()
+              itens = [i.strip(" -") for i in re.split(r"[\n;]", notas) if i.strip(" -")]
+              novidades = "\n".join(f"- {i}" for i in itens) or "- Atualização publicada."
+          bloco = (f"{INICIO}\n## 🆕 Novidades da versão atual — v{versao}\n\n"
+                   f"> 🤖 Quem atualizou esta página foi o próprio Golem: quando uma versão "
+                   f"nova sai, ele mesmo traz a novidade para cá. Um robô lê o `versao.json` "
+                   f"deste repositório de hora em hora (e na hora em que sai versão nova) "
+                   f"e reescreve esta seção. A versão de hoje é a do selo no topo.\n\n"
+                   f"{novidades}\n{FIM}")
+          with open("README.md", encoding="utf-8") as f:
+              texto = f.read()
+          if INICIO in texto and FIM in texto:
+              novo = re.sub(re.escape(INICIO) + r".*?" + re.escape(FIM), bloco, texto, flags=re.S)
+          else:
+              novo = texto.rstrip() + "\n\n---\n\n" + bloco + "\n"
+          if novo != texto:
+              with open("README.md", "w", encoding="utf-8") as f:
+                  f.write(novo)
+              print("README atualizado")
+          else:
+              print("README ja estava certo, nada mudou")
+          PYEOF
+      - name: Publicar se mudou
+        run: |
+          if git diff --quiet README.md; then
+            echo "Pagina ja estava certa."
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add README.md
+            git commit -m "Pagina: novidades regeneradas do manifesto (robo)"
+            git push
+          fi
