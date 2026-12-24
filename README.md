@@ -1,6 +1,8 @@
 <div align="center">
 
-<img src="banners/banner-golem-servidor.svg" alt="Quer um Golem para o seu servidor? Eu faço o seu bot do seu jeito, com a sua personalidade e a cara do seu servidor. Fala comigo no Discord: Pedrão_PH" width="920">
+<a href="https://discord.com/channels/986756876312141834"><img src="banners/banner-golem-servidor.svg" alt="Quer um Golem para o seu servidor? Eu faço o seu bot do seu jeito, com a sua personalidade e a cara do seu servidor. Fala comigo no Discord: Pedrão_PH" width="920"></a>
+
+### 👉 [Clique no banner ou aqui para entrar no servidor do Discord do Golem](https://discord.com/channels/986756876312141834)
 
 </div>
 
