@@ -50,15 +50,17 @@
 ---
 
 <!-- AUTO:NOVIDADES:INICIO -->
-## 🆕 Novidades da versão atual — v78
+## 🆕 Novidades da versão atual — v79
 
 > 🤖 Quem atualizou esta página foi o próprio Golem: quando uma versão nova sai, ele mesmo traz a novidade para cá. Um robô lê o `versao.json` deste repositório de hora em hora (e na hora em que sai versão nova) e reescreve esta seção. A versão de hoje é a do selo no topo.
 
-### ✨ O que chegou na v78
+### ✨ O que chegou na v79
 
-- 📨 **Convites rastreados por rede**: convites separados para Twitch, TikTok, YouTube e Discord, com ranking de quem mais trouxe gente, XP por convite e cargos de recrutador por marco.
-- 🧹 **Servidor quieto no boot**: nada de reorganizar canais ou cargos sozinho ao ligar — o visual só se atualiza quando um chefe pede.
-- 🔄 **Atualização obrigatória entre PCs**: se um computador ficar numa versão antiga, ele se atualiza sozinho antes de assumir o comando, para os dois nunca brigarem de versão.
+- 🎵 **Painel Tocando agora sem spam**: o painel não some mais, os controles aparecem sem precisar digitar `fila` e os avisos de online/atualização não se repetem a cada reinício.
+- 📋 **Playlist inteira**: playlist entra completa, até 500 músicas, e colar só o link no canal de pedir música já toca — playlist ou música única, o Golem diferencia.
+- 🔊 **Volume até 400%** para todo mundo na chamada, com painel para aumentar, diminuir e mutar deslizando.
+- 🔄 **Atualização e revezamento entre PCs corrigidos**: manifesto com endereço de atualização, cada PC com seu sinal e o principal cedendo para o outro sem briga de versão.
+- 🎮 **Promoções corrigidas**: erros do card de promoção resolvidos.
 <!-- AUTO:NOVIDADES:FIM -->
 
 ---

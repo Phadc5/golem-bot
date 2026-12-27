@@ -1,1 +1,7 @@
-{"versao": 79, "arquivo": "index.js", "url": "https://raw.githubusercontent.com/Phadc5/golem-bot/main/index.js", "notas": "v79: corrige atualizacao obrigatoria (manifesto com url), revezamento entre PCs (principal cede, heartbeat por PC) e erros das promocoes (Components V2 e card ffmpeg)."}
+{
+  "versao": 79,
+  "arquivo": "index.js",
+  "url": "https://raw.githubusercontent.com/Phadc5/golem-bot/main/index.js",
+  "notas": "v79: painel sem spam, playlist inteira e link puro, volume ate 400%, atualizacao obrigatoria e revezamento entre PCs corrigidos, promocoes corrigidas.",
+  "novidades": "### ✨ O que chegou na v79\n\n- 🎵 **Painel Tocando agora sem spam**: o painel não some mais, os controles aparecem sem precisar digitar `fila` e os avisos de online/atualização não se repetem a cada reinício.\n- 📋 **Playlist inteira**: playlist entra completa, até 500 músicas, e colar só o link no canal de pedir música já toca — playlist ou música única, o Golem diferencia.\n- 🔊 **Volume até 400%** para todo mundo na chamada, com painel para aumentar, diminuir e mutar deslizando.\n- 🔄 **Atualização e revezamento entre PCs corrigidos**: manifesto com endereço de atualização, cada PC com seu sinal e o principal cedendo para o outro sem briga de versão.\n- 🎮 **Promoções corrigidas**: erros do card de promoção resolvidos."
+}
