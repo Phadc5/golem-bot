@@ -2,7 +2,33 @@ const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
 const crypto = require('crypto');
-const { Client, GatewayIntentBits, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, StringSelectMenuBuilder, ContainerBuilder, TextDisplayBuilder, SeparatorBuilder, SectionBuilder, ThumbnailBuilder, MessageFlags, PermissionFlagsBits, AttachmentBuilder, MediaGalleryBuilder, MediaGalleryItemBuilder, ActivityType } = require('discord.js');
+
+// Registro de erros em arquivo: antes nao havia log nenhum, entao erro que
+// acontecia com o bot ligado sumia. Agora todo console.error vai pra
+// erros.log (com data/hora), sem gravar chave/token/senha.
+const errosLogPath = path.join(__dirname, 'erros.log');
+try {
+  if (fs.existsSync(errosLogPath) && fs.statSync(errosLogPath).size > 2 * 1024 * 1024) {
+    fs.renameSync(errosLogPath, path.join(__dirname, 'erros-velho.log'));
+  }
+} catch (_) {}
+function registrarErro(args) {
+  try {
+    const texto = args.map((a) => (a && a.stack) ? a.stack : String(a)).join(' ')
+      .replace(/(token|api[_-]?key|senha|password|secret)\s*[:=]\s*\S+/gi, '$1=[escondido]')
+      .slice(0, 4000);
+    fs.appendFileSync(errosLogPath, '[' + new Date().toISOString() + '] ' + texto + '\n');
+  } catch (_) {}
+}
+const consoleErrorOriginal = console.error.bind(console);
+console.error = (...args) => { registrarErro(args); consoleErrorOriginal(...args); };
+process.on('unhandledRejection', (err) => {
+  console.error('[ERRO NAO TRATADO]', err && err.message ? err.message : err);
+});
+process.on('uncaughtException', (err) => {
+  console.error('[ERRO FATAL]', err && err.stack ? err.stack : err);
+});
+const { Client, GatewayIntentBits, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, StringSelectMenuBuilder, ContainerBuilder, TextDisplayBuilder, SeparatorBuilder, SectionBuilder, ThumbnailBuilder, MessageFlags, PermissionFlagsBits, AttachmentBuilder, MediaGalleryBuilder, MediaGalleryItemBuilder, ActivityType, OverflowMenuBuilder, OverflowMenuGroupBuilder, MenuActionItemBuilder, MenuActionItemStyle, CollapsibleBuilder, CollapsibleItemBuilder } = require('discord.js');
 const {
   joinVoiceChannel,
   createAudioPlayer,
@@ -77,7 +103,7 @@ const SO_NUVEM = MODO === 'nuvem';
 const SO_PC = MODO === 'pc';
 
 // ===== v67: versao, atualizacao com aviso e revezamento entre PCs =====
-const VERSAO_ATUAL = 78;
+const VERSAO_ATUAL = 79;
 // TROCAR se o repositorio mudar: manifesto publico {versao, url, notas}
 const URL_ATUALIZACAO = process.env.GOLEM_URL_ATUALIZACAO || 'https://raw.githubusercontent.com/Phadc5/golem-bot/main/versao.json';
 const NOME_PC = require('os').hostname();
@@ -113,11 +139,11 @@ function thumbYouTube(url) {
   const m = String(url || '').match(/(?:v=|youtu\.be\/|shorts\/)([A-Za-z0-9_-]{6,})/);
   return m ? 'https://i.ytimg.com/vi/' + m[1] + '/hqdefault.jpg' : null;
 }
-function embedMusica(track, titulo) {
+function embedMusica(track, titulo, session) {
   const e = new EmbedBuilder().setColor(COR.musica)
     .setTitle(titulo || '🎵 Tocando agora')
-    .setDescription('**' + track.title + '**')
-    .setFooter({ text: 'Golem • Servidor de Live' });
+    .setDescription('**' + track.title + '**' + (session ? '\n' + barraVolume(session) : ''))
+    .setFooter({ text: 'Golem • Servidor de Live' + (session ? ' • ' + textoVolume(session) : '') });
   const t = thumbYouTube(track.url);
   if (t) e.setThumbnail(t);
   if (track.url) e.setURL(track.url);
@@ -129,9 +155,87 @@ function embedSimples(cor, titulo, descricao) {
   return e;
 }
 
-const MAX_PLAYLIST = 100;
+const MAX_PLAYLIST = 500;
 
-function runYtDlpJson(args) {
+// Link colado sem comando (pedido do senhor): no #pedir-musica, jogar so o
+// link ja toca. Playlist entra inteira; musica sozinha entra uma. Fora do
+// canal de musica nao cata nada (nao vira spam nos outros canais).
+function classificarLinkMusica(urlBruta) {
+  let u = String(urlBruta || '').trim().replace(/^[<(\[]+/, '').replace(/[>)\].,;!?]+$/, '');
+  const uriSpotify = u.match(/^spotify:(playlist|album|track):([A-Za-z0-9]+)$/i);
+  if (uriSpotify) {
+    return { url: 'https://open.spotify.com/' + uriSpotify[1].toLowerCase() + '/' + uriSpotify[2],
+      tipo: uriSpotify[1].toLowerCase() === 'track' ? 'musica' : 'playlist', fonte: 'spotify' };
+  }
+  let parsed;
+  try { parsed = new URL(u); } catch (e) { return null; }
+  const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+  const caminho = parsed.pathname || '/';
+  if (host === 'open.spotify.com') {
+    const m = caminho.match(/^\/(?:intl-[a-z-]+\/)?(playlist|album|track)\/([A-Za-z0-9]+)/i);
+    if (!m) return null;
+    return { url: u, tipo: m[1].toLowerCase() === 'track' ? 'musica' : 'playlist', fonte: 'spotify' };
+  }
+  if (host === 'youtu.be') {
+    if (parsed.searchParams.get('list')) return { url: u, tipo: 'playlist', fonte: 'youtube' };
+    if (/^\/[A-Za-z0-9_-]{6,}/.test(caminho)) return { url: u, tipo: 'musica', fonte: 'youtube' };
+    return null;
+  }
+  if (host === 'youtube.com' || host === 'm.youtube.com' || host === 'music.youtube.com' ||
+      host === 'youtube-nocookie.com') {
+    if (/^\/playlist\/?$/i.test(caminho) || parsed.searchParams.get('list')) {
+      return { url: u, tipo: 'playlist', fonte: 'youtube' };
+    }
+    if (/^\/watch\/?$/i.test(caminho) && parsed.searchParams.get('v')) {
+      return { url: u, tipo: 'musica', fonte: 'youtube' };
+    }
+    if (/^\/(shorts|live|embed)\/[A-Za-z0-9_-]{6,}/i.test(caminho)) {
+      return { url: u, tipo: 'musica', fonte: 'youtube' };
+    }
+  }
+  return null;
+}
+function extrairLinkMusica(texto) {
+  const t = String(texto || '');
+  const uri = t.match(/spotify:(?:playlist|album|track):[A-Za-z0-9]+/i);
+  if (uri) return classificarLinkMusica(uri[0]);
+  for (const m of t.matchAll(/https?:\/\/[^\s<>()\[\]]+/gi)) {
+    const achado = classificarLinkMusica(m[0]);
+    if (achado) return achado;
+  }
+  return null;
+}
+function ehCanalPedirMusicaNome(nome) {
+  return /(^|-)pedir-musica($|-)/.test(nomeLimpoCanal(nome || ''));
+}
+
+// Trava anti-spam de aviso (pedido do senhor): reinicio pelo vigia de arquivo
+// nao anuncia "online/assumiu" nem "atualizando" de novo. Registro em arquivo
+// sobrevive ao reinicio (a trava antiga era so em memoria e zerava a cada
+// processo novo, por isso o aviso aparecia um monte de vezes).
+const avisosOnlinePath = path.join(__dirname, 'avisos-online.json');
+function lerRegistroAvisos() {
+  try { return JSON.parse(fs.readFileSync(avisosOnlinePath, 'utf8')) || {}; } catch (e) { return {}; }
+}
+function gravarRegistroAvisos(reg) {
+  try { fs.writeFileSync(avisosOnlinePath, JSON.stringify(reg || {})); } catch (e) {}
+}
+function decidirAvisoOnline(registro, agora, motivo, versao) {
+  const reg = registro || {};
+  const ultimo = Number(reg.onlineEm) || 0;
+  if (!ultimo) return true;
+  const idade = agora - ultimo;
+  if (Number(reg.onlineVersao) !== Number(versao) && idade > 5 * 60 * 1000) return true;
+  // Queda/volta de verdade (outro PC sumiu): avisa, mas no maximo 1x/10min.
+  if (/sumiu|principal sumiu/i.test(String(motivo || ''))) return idade > 10 * 60 * 1000;
+  // Reinicio comum/atualizacao pelo vigia: so 1x a cada 30min.
+  return idade > 30 * 60 * 1000;
+}
+function decidirAvisoAtualizacao(registro, versaoNova) {
+  return Number((registro || {}).atualizacaoVersao) !== Number(versaoNova);
+}
+
+function runYtDlpJson(args, timeoutMs) {
   return new Promise((resolve, reject) => {
     const proc = spawn('yt-dlp', args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
     let out = '';
@@ -139,7 +243,7 @@ function runYtDlpJson(args) {
     const timer = setTimeout(() => {
       proc.kill('SIGKILL');
       reject(new Error('yt-dlp demorou demais para responder.'));
-    }, 60000);
+    }, timeoutMs || 60000);
     proc.stdout.on('data', (d) => { out += d.toString(); });
     proc.stderr.on('data', (d) => { err += d.toString(); });
     proc.on('error', (e) => { clearTimeout(timer); reject(e); });
@@ -198,24 +302,72 @@ async function interpretWithGemini(query) {
 }
 
 // Transforma o pedido (link, playlist ou nome) numa lista de faixas { title, url }
+// Playlist INTEIRA: link watch?v=...&list=..., music.youtube, youtu.be?list=
+// e playlist do Spotify entram todas (ate MAX_PLAYLIST), sem repetir.
 async function resolveTracks(query) {
-  const isUrl = /^https?:\/\//i.test(query);
-  const isPlaylist = isUrl && /[?&]list=/.test(query);
+  const texto = String(query || '').trim();
+  const linkNaFrase = texto.match(/https?:\/\/\S+/i);
+  let q = linkNaFrase ? linkNaFrase[0].replace(/[)>.,]+$/, '') : texto;
+  const uriSpotify = q.match(/^spotify:(playlist|album|track):([A-Za-z0-9]+)$/i);
+  if (uriSpotify) q = 'https://open.spotify.com/' + uriSpotify[1].toLowerCase() + '/' + uriSpotify[2];
+  const isUrl = /^https?:\/\//i.test(q);
 
-  if (isPlaylist) {
+  // Spotify (playlist/album/musica): o yt-dlp le os titulos; cada faixa toca
+  // buscando no YouTube na hora (ytsearch1), sem precisar baixar nada antes.
+  if (isUrl && /open\.spotify\.com\/(?:intl-[a-z-]+\/)?(playlist|album|track)\//i.test(q)) {
     const data = await runYtDlpJson([
-      '--flat-playlist',
-      '--dump-single-json',
-      '--no-warnings',
-      '--playlist-end', String(MAX_PLAYLIST),
-      query,
-    ]);
-    const entries = (data.entries || []).filter(Boolean);
-    if (!entries.length) throw new Error('A playlist veio vazia ou nao consegui ler ela.');
-    return entries.map((e) => ({
-      title: e.title || 'Sem titulo',
-      url: e.url && e.url.startsWith('http') ? e.url : 'https://www.youtube.com/watch?v=' + e.id,
-    }));
+      '--flat-playlist', '--dump-single-json', '--no-warnings',
+      '--playlist-end', String(MAX_PLAYLIST), q,
+    ], 120000);
+    const entries = (data.entries && data.entries.length ? data.entries : [data]).filter(Boolean);
+    const tracks = [];
+    const vistos = new Set();
+    for (const e of entries) {
+      const artista = e.artist || e.uploader || e.channel || (e.artists && e.artists[0]) || '';
+      const titulo = (artista ? artista + ' - ' : '') + (e.title || e.track || 'Sem titulo');
+      const chave = titulo.toLowerCase();
+      if (vistos.has(chave)) continue;
+      vistos.add(chave);
+      tracks.push({ title: titulo, url: 'ytsearch1:' + titulo + ' official audio' });
+    }
+    if (!tracks.length) throw new Error('A playlist do Spotify veio vazia ou nao consegui ler ela.');
+    return tracks;
+  }
+
+  const listMatch = q.match(/[?&]list=([A-Za-z0-9_-]+)/) ||
+    (/^(PL|UU|OL|RD|LL)[A-Za-z0-9_-]{10,}$/.test(q) ? [q, q] : null);
+  if (listMatch) {
+    const listId = listMatch[1];
+    const canonica = 'https://www.youtube.com/playlist?list=' + listId;
+    const lerPlaylist = async (url) => {
+      const data = await runYtDlpJson([
+        '--flat-playlist', '--dump-single-json', '--no-warnings',
+        '--playlist-end', String(MAX_PLAYLIST), url,
+      ], 180000);
+      const tracks = [];
+      const vistos = new Set();
+      for (const e of (data.entries || [])) {
+        if (!e || !e.id || vistos.has(e.id)) continue;
+        if (/^(\[private video\]|\[deleted video\]|private video|deleted video)$/i.test(e.title || '')) continue;
+        vistos.add(e.id);
+        tracks.push({ title: e.title || 'Sem titulo', url: 'https://www.youtube.com/watch?v=' + e.id });
+      }
+      return tracks;
+    };
+    let tracks = await lerPlaylist(canonica).catch(() => []);
+    // Mix (RD...) e alguns links so abrem pelo endereco original: tenta ele
+    if (tracks.length <= 1 && q !== canonica) {
+      const peloOriginal = await lerPlaylist(q).catch(() => []);
+      if (peloOriginal.length > tracks.length) tracks = peloOriginal;
+    }
+    if (!tracks.length) throw new Error('A playlist veio vazia ou nao consegui ler ela. Confere se ela e publica.');
+    if (tracks.length === 1) {
+      tracks.aviso = '⚠️ Essa playlist so deixou ler **1 musica** (mix/privada?). ' +
+        'Pra entrar inteira, manda o link da playlist publica (youtube.com/playlist?list=...).';
+    } else if (tracks.length >= MAX_PLAYLIST) {
+      tracks.aviso = '⚠️ Playlist gigante: entraram as primeiras **' + MAX_PLAYLIST + '** musicas.';
+    }
+    return tracks;
   }
 
   if (isUrl) {
@@ -223,22 +375,22 @@ async function resolveTracks(query) {
       '--no-playlist',
       '--dump-single-json',
       '--no-warnings',
-      query,
+      q,
     ]);
     const entry = data.entries && data.entries.length ? data.entries[0] : data;
     if (!entry || (!entry.webpage_url && !entry.id)) {
       throw new Error('Nao achei nada para esse link.');
     }
     return [{
-      title: entry.title || query,
+      title: entry.title || q,
       url: entry.webpage_url || 'https://www.youtube.com/watch?v=' + entry.id,
     }];
   }
 
   // Pedido em texto: a IA interpreta, depois busca cada musica no YouTube
-  const interpreted = await interpretWithGemini(query);
-  const searches = interpreted && interpreted.length ? interpreted : [query];
-  if (interpreted) console.log('[GEMINI] Entendeu "' + query + '" como: ' + searches.join(' | '));
+  const interpreted = await interpretWithGemini(q);
+  const searches = interpreted && interpreted.length ? interpreted : [q];
+  if (interpreted) console.log('[GEMINI] Entendeu "' + q + '" como: ' + searches.join(' | '));
 
   const tracks = [];
   for (const search of searches) {
@@ -265,6 +417,71 @@ async function resolveTracks(query) {
 }
 
 
+// --- Volume da musica (botoes no painel "Tocando agora") ---
+// Discord nao tem controle deslizante em mensagem de bot: sao botoes de
+// diminuir / aumentar / mutar, de 0% a 400% (pedido do senhor, pra aumentar
+// pra todo mundo na call), aplicados ao vivo no player
+// (inlineVolume) e salvos em volume-musica.json pra valer entre musicas,
+// no automatico e depois de reiniciar o bot.
+const VOLUME_MIN = 0;
+const VOLUME_MAX = 400;
+const VOLUME_PASSO = 10;
+const VOLUME_PADRAO = 100;
+const volumeStatePath = path.join(__dirname, 'volume-musica.json');
+function limitarVolume(v) {
+  const n = Math.round(Number(v));
+  if (!isFinite(n)) return VOLUME_PADRAO;
+  return Math.max(VOLUME_MIN, Math.min(VOLUME_MAX, n));
+}
+function carregarVolumeSalvo() {
+  try {
+    const d = JSON.parse(fs.readFileSync(volumeStatePath, 'utf8'));
+    return { volume: limitarVolume(d.volume), mutado: !!d.mutado,
+             volumeAntesMute: limitarVolume(d.volumeAntesMute || d.volume || VOLUME_PADRAO) };
+  } catch (_) { return { volume: VOLUME_PADRAO, mutado: false, volumeAntesMute: VOLUME_PADRAO }; }
+}
+function salvarVolume(session) {
+  try {
+    fs.writeFileSync(volumeStatePath, JSON.stringify({
+      volume: limitarVolume(session.volume), mutado: !!session.mutado,
+      volumeAntesMute: limitarVolume(session.volumeAntesMute || session.volume || VOLUME_PADRAO),
+    }));
+  } catch (err) { console.error('[VOLUME] Nao consegui salvar:', err.message); }
+}
+function volumeEfetivo(session) {
+  return (!session || session.mutado) ? 0 : limitarVolume(session.volume);
+}
+function aplicarVolume(session) {
+  const r = session && session.resource;
+  if (r && r.volume && typeof r.volume.setVolume === 'function') {
+    try { r.volume.setVolume(volumeEfetivo(session) / 100); } catch (_) {}
+  }
+}
+function passoVolume(atual, direcao) {
+  // Passo que nao obriga clicar 40 vezes: 10 ate 100%, 25 ate 200%, 50 acima
+  const ref = direcao > 0 ? atual : atual - 1;
+  if (ref < 100) return 10;
+  if (ref < 200) return 25;
+  return 50;
+}
+function barraVolume(session) {
+  // 15 casas pra faixa toda 0% a 400%: metade da barra e o caminho ate 100%
+  // (onde o uso normal mora) e a outra metade e o ganho extra ate 400%.
+  const v = volumeEfetivo(session);
+  const pos = v <= 100 ? Math.round((v / 100) * 7.5) : Math.round(7.5 + ((v - 100) / 300) * 7.5);
+  const barra = '▰'.repeat(pos) + '🔘' + '▱'.repeat(15 - pos);
+  if (session && session.mutado) {
+    return '🔇 ' + barra + ' **Mutado** (volta pra ' + limitarVolume(session.volumeAntesMute || session.volume || VOLUME_PADRAO) + '%)';
+  }
+  return '🔈 ' + barra + ' 🔊 **' + v + '%**' + (v > 200 ? ' ⚠️ acima de 200% pode distorcer' : '');
+}
+function textoVolume(session) {
+  if (session && session.mutado) {
+    return '🔇 Mutado (volta pra ' + limitarVolume(session.volumeAntesMute || session.volume || VOLUME_PADRAO) + '%)';
+  }
+  return '🔊 Volume: ' + volumeEfetivo(session) + '%';
+}
+
 // --- Memoria de fila: salva o que esta tocando para voltar apos reiniciar ---
 const queueStatePath = path.join(__dirname, 'fila-salva.json');
 function saveQueueState(guildId, sincronizar) {
@@ -279,9 +496,14 @@ function saveQueueState(guildId, sincronizar) {
       guildId,
       voiceChannelId: session.voiceChannelId,
       textChannelId: session.textChannel ? session.textChannel.id : null,
+      volume: limitarVolume(session.volume),
+      mutado: !!session.mutado,
+      volumeAntesMute: limitarVolume(session.volumeAntesMute || session.volume || VOLUME_PADRAO),
       current: session.current,
       posicaoSegundos: session.current ? Math.floor((session.currentOffset || 0) + (session.currentStart ? (Date.now() - session.currentStart) / 1000 : 0)) : 0,
       queue: session.queue,
+      painelMsgId: session.painelMsg ? session.painelMsg.id : (session.painelMsgId || null),
+      painelChannelId: session.painelMsg && session.painelMsg.channel ? session.painelMsg.channel.id : (session.painelChannelId || null),
     }));
   } catch (err) { console.error('[FILA] Nao consegui salvar:', err.message); }
   // v69: salvar posicao a cada 5s NAO agenda sync (era o loop de publicacao)
@@ -309,6 +531,10 @@ function killProcesses(session) {
 
 function destroySession(guildId, keepState) {
   const session = sessions.get(guildId);
+  if (session && session.textChannel && session.painelMsg) {
+    session.pausado = false;
+    enviarPainelMusica(session, null); // painel fica, esperando o proximo pedido
+  }
   if (!keepState) clearQueueState();
   if (!session) return;
   killProcesses(session);
@@ -348,8 +574,10 @@ async function enviarComPrioridade(canal, payload, prioridade) {
 // Nao-lido (Pedro): bot nao marca lido pros outros; aviso inutil se apaga
 // sozinho. Marcador GOLEM-TEMP permite limpar sobra apos restart.
 const TEMPO_AVISO = { curto: 30*1000, medio: 60*1000, longo: 5*60*1000 };
+const painelMsgIds = new Set(); // mensagens do painel Tocando agora: nunca apagar/editar por cima
 function agendarAutoApagar(msg, ms) {
   if (!msg || !msg.delete) return null;
+  if (painelMsgIds.has(msg.id)) return null; // painel fixo nao some sozinho
   const t = setTimeout(() => { try { msg.delete().catch(() => {}); } catch (_) {} }, Math.max(1000, Number(ms) || TEMPO_AVISO.medio));
   if (t.unref) t.unref();
   return t;
@@ -368,7 +596,8 @@ async function limparAvisosTemporarios(canal) {
   try {
     const msgs = await canal.messages.fetch({ limit: 50 });
     for (const m of msgs.values()) {
-      if (m.author && client.user && m.author.id === client.user.id && String(m.content || '').includes('GOLEM-TEMP')) {
+      if (m.author && client.user && m.author.id === client.user.id && String(m.content || '').includes('GOLEM-TEMP') &&
+          Date.now() - (m.createdTimestamp || 0) > 60 * 1000) {
         await m.delete().catch(() => {}); n++;
       }
     }
@@ -381,7 +610,10 @@ async function limparAvisosTemporarios(canal) {
 const ultimaMsgBot = new Map();
 async function enviarLimpo(channel, payload) {
   if (!channel) return null;
-  const anterior = ultimaMsgBot.get(channel.id);
+  let anterior = ultimaMsgBot.get(channel.id);
+  // Nunca editar/apagar o painel Tocando agora por cima: era isso que fazia
+  // o painel sumir e o senhor ter que digitar "fila" pra achar os botoes.
+  if (anterior && painelMsgIds.has(anterior.id)) anterior = null;
   let nova = null;
   if (anterior && anterior.edit) nova = await anterior.edit(aplicarPrioridadeNotificacao(payload, 'silencioso')).catch(() => null);
   if (!nova) nova = await enviarComPrioridade(channel, payload, 'silencioso').catch(() => null);
@@ -396,30 +628,76 @@ async function enviarLimpo(channel, payload) {
 
 // Modo automatico (pedido do Pedro): fila vazia = busca musica no hype sozinho
 const TEMAS_AUTO = [
-  'musicas mais tocadas spotify brasil 2026',
-  'top hits brasil 2026',
-  'lancamentos funk 2026',
-  'sertanejo mais tocado 2026',
-  'pop hits 2026 official audio',
-  'musicas em alta brasil agora',
-  'rock hits mais tocados',
-  'pagode mais tocado 2026',
+  'musicas mais tocadas brasil official audio',
+  'top hits brasil official audio',
+  'funk hits official audio',
+  'sertanejo mais tocado official audio',
+  'pop hits official audio',
+  'rock hits official audio',
+  'pagode mais tocado official audio',
+  'neffex official audio',
 ];
+// Video que NAO e musica nunca entra no automatico (ex.: "Spotify Wrapped
+// 2026 Reveals..." que tocou sozinho no print do senhor).
+const TITULO_NAO_MUSICA = /(wrapped|reveals|charts|top streaming|noticias|news|entrevista|interview|podcast|trailer|teaser|reaction|react|review|analise|documentario|ao vivo|full concert|show completo|compilation|full album|greatest hits|playlist|mix \d|coletanea)/i;
+function ehMusicaDeVerdade(e) {
+  if (!e || !e.id) return false;
+  if (TITULO_NAO_MUSICA.test(e.title || '')) return false;
+  if (e.duration && (e.duration < 70 || e.duration > 480)) return false;
+  return true;
+}
 async function buscarMusicaAutomatica(session) {
   session.autoTocadas = session.autoTocadas || new Set();
-  for (let tentativa = 0; tentativa < 3; tentativa++) {
-    const tema = TEMAS_AUTO[Math.floor(Math.random() * TEMAS_AUTO.length)];
-    try {
-      const data = await runYtDlpJson(['--flat-playlist', '--dump-single-json', '--no-warnings', 'ytsearch20:' + tema]);
-      const entries = (data.entries || []).filter((e) => e && e.id && !session.autoTocadas.has(e.id) && (!e.duration || (e.duration > 60 && e.duration < 600)));
-      if (!entries.length) continue;
-      const e = entries[Math.floor(Math.random() * entries.length)];
-      session.autoTocadas.add(e.id);
-      if (session.autoTocadas.size > 100) session.autoTocadas.clear();
-      return { title: e.title || tema, url: e.webpage_url || 'https://www.youtube.com/watch?v=' + e.id, automatica: true };
-    } catch (err) { console.error('[AUTO] Busca falhou:', err.message); }
+  // Rodadas: tenta TODOS os temas (embaralhados). Se todas as musicas
+  // encontradas ja tocaram, libera as MAIS ANTIGAS do historico (mantendo
+  // as 10 ultimas bloqueadas) e tenta de novo — nunca para por esgotar.
+  for (let rodada = 0; rodada < 4; rodada++) {
+    const temas = [...TEMAS_AUTO].sort(() => Math.random() - 0.5);
+    let achouAlguma = false;
+    let temasEsgotados = 0;
+    for (const tema of temas) {
+      try {
+        const data = await runYtDlpJson(['--flat-playlist', '--dump-single-json', '--no-warnings', 'ytsearch30:' + tema]);
+        const validas = (data.entries || []).filter(ehMusicaDeVerdade);
+        if (validas.length) achouAlguma = true;
+        const entries = validas.filter((e) => !session.autoTocadas.has(e.id));
+        if (!entries.length) { if (validas.length && ++temasEsgotados >= 3) break; continue; }
+        const e = entries[Math.floor(Math.random() * entries.length)];
+        session.autoTocadas.add(e.id);
+        if (session.autoTocadas.size > 200) {
+          // Historico grande demais: solta as 100 mais antigas (Set guarda a ordem)
+          for (const id of [...session.autoTocadas].slice(0, 100)) session.autoTocadas.delete(id);
+        }
+        return { title: e.title || tema, url: e.webpage_url || 'https://www.youtube.com/watch?v=' + e.id, automatica: true };
+      } catch (err) { console.error('[AUTO] Busca falhou:', err.message); }
+    }
+    if (achouAlguma && session.autoTocadas.size) {
+      const liberar = Math.max(1, session.autoTocadas.size - 10);
+      console.log('[AUTO] Esgotou as nao repetidas; liberando as ' + liberar + ' mais antigas do historico.');
+      for (const id of [...session.autoTocadas].slice(0, liberar)) session.autoTocadas.delete(id);
+      continue;
+    }
+    break; // busca falhou em tudo (rede/yt-dlp): quem chama agenda nova tentativa
   }
   return null;
+}
+
+// Autoplay nunca desiste: se a busca falhar, tenta de novo com espera
+// crescente (5s, 10s, 20s... ate 60s), ate achar musica ou desligarem.
+function agendarRetentativaAuto(guildId, session) {
+  if (session.autoRetryTimer) return;
+  session.autoTentativas = (session.autoTentativas || 0) + 1;
+  const espera = Math.min(60000, 5000 * Math.pow(2, Math.min(session.autoTentativas - 1, 4)));
+  console.log('[AUTO] Sem musica agora; nova tentativa em ' + Math.round(espera / 1000) + 's (tentativa ' + session.autoTentativas + ').');
+  session.autoRetryTimer = setTimeout(() => {
+    session.autoRetryTimer = null;
+    if (sessions.get(guildId) !== session) return;
+    if (session.autoplay === false || session.current || session.queue.length) return;
+    session.advancing = false;
+    session.buscandoAuto = false;
+    playNext(guildId);
+  }, espera);
+  if (session.autoRetryTimer.unref) session.autoRetryTimer.unref();
 }
 
 function playNext(guildId) {
@@ -438,26 +716,41 @@ function playNext(guildId) {
     buscarMusicaAutomatica(session).then((auto) => {
       session.buscandoAuto = false;
       session.advancing = false;
-      if (auto && sessions.get(guildId) === session) { session.queue.push(auto); playNext(guildId); }
-      else if (session.textChannel) enviarLimpo(session.textChannel, { embeds: [embedSimples(COR.aviso, '⏹️ Fila acabou', 'Nao achei musica automatica agora. Pede uma com `tocar <musica>`.')] }).catch(() => {});
+      if (auto && sessions.get(guildId) === session) {
+        session.autoTentativas = 0;
+        session.queue.push(auto);
+        playNext(guildId);
+      } else if (sessions.get(guildId) === session && session.autoplay !== false && !session.current && !session.queue.length) {
+        agendarRetentativaAuto(guildId, session);
+      }
+    }).catch((err) => {
+      console.error('[AUTO] Erro inesperado na busca:', err && err.message);
+      session.buscandoAuto = false;
+      session.advancing = false;
+      if (sessions.get(guildId) === session && session.autoplay !== false && !session.current && !session.queue.length) {
+        agendarRetentativaAuto(guildId, session);
+      }
     });
     return;
   }
   if (!track) {
     session.advancing = false;
     if (session.textChannel) {
-      enviarLimpo(session.textChannel, { embeds: [embedSimples(COR.aviso, '⏹️ Fila acabou', 'Fico aqui no canal de voz esperando. Pede outra com `tocar <musica>` ou `cola uma playlist de <artista>`.')] }).catch(() => {});
+      enviarPainelMusica(session, null); // painel fixo continua, esperando pedido
     }
     // Nao sai do canal: fica esperando o proximo pedido (pedido do Pedro)
     saveQueueState(guildId);
     return;
   }
 
+  session.autoTentativas = 0;
+  if (session.autoRetryTimer) { clearTimeout(session.autoRetryTimer); session.autoRetryTimer = null; }
+  session.pausado = false;
   session.currentOffset = track.offset || 0;
   session.currentStart = Date.now();
   console.log('[TOCANDO] ' + track.title + (session.currentOffset ? ' (continuando de ' + session.currentOffset + 's)' : ''));
   if (session.textChannel) {
-    enviarLimpo(session.textChannel, { embeds: [embedMusica(track)], components: [...botoesMusica(session), menuMusica()] });
+    enviarPainelMusica(session, track);
   }
 
   const ytdlp = spawn('yt-dlp', [
@@ -504,7 +797,9 @@ function playNext(guildId) {
     session.ffmpeg = null;
     setTimeout(() => playNext(guildId), 1000);
   });
-  const resource = createAudioResource(ffmpeg.stdout, { inputType: StreamType.Raw });
+  const resource = createAudioResource(ffmpeg.stdout, { inputType: StreamType.Raw, inlineVolume: true });
+  session.resource = resource;
+  aplicarVolume(session);
   session.advancing = false;
   session.player.play(resource);
 }
@@ -527,9 +822,14 @@ async function createSession(guild, voiceChannel, textChannel) {
   await entersState(connection, VoiceConnectionStatus.Ready, 15000);
 
   const player = createAudioPlayer();
+  const volumeSalvo = carregarVolumeSalvo();
   const session = {
     connection,
     player,
+    resource: null,
+    volume: volumeSalvo.volume,
+    mutado: volumeSalvo.mutado,
+    volumeAntesMute: volumeSalvo.volumeAntesMute,
     queue: [],
     current: null,
     tocadas: 0,
@@ -548,9 +848,7 @@ async function createSession(guild, voiceChannel, textChannel) {
   });
   player.on('error', (err) => {
     console.error('[ERRO PLAYER]', err.message);
-    if (session.textChannel) {
-      enviarLimpo(session.textChannel, { embeds: [embedSimples(COR.erro, '⚠️ Deu erro nessa musica', 'Pulando para a proxima da fila.')] }).catch(() => {});
-    }
+    // erro numa musica: so registra, sem apagar/editar o painel por cima
     playNext(guild.id);
   });
   connection.on(VoiceConnectionStatus.Disconnected, async () => {
@@ -595,8 +893,15 @@ async function restoreQueue() {
     }
     const textChannel = saved.textChannelId ? guild.channels.cache.get(saved.textChannelId) : null;
     const session = await createSession(guild, voiceChannel, textChannel);
+    if (saved.volume != null) {
+      session.volume = limitarVolume(saved.volume);
+      session.mutado = !!saved.mutado;
+      session.volumeAntesMute = limitarVolume(saved.volumeAntesMute || saved.volume || VOLUME_PADRAO);
+    }
     if (saved.current && saved.posicaoSegundos) saved.current.offset = saved.posicaoSegundos;
     session.queue = [...(saved.current ? [saved.current] : []), ...(saved.queue || [])];
+    session.painelMsgId = saved.painelMsgId || null;
+    session.painelChannelId = saved.painelChannelId || null;
     console.log('[FILA] Restaurando ' + session.queue.length + ' musica(s) da sessao anterior.');
     playNext(guild.id);
     return true;
@@ -906,7 +1211,7 @@ const promoCacheDir = path.join(__dirname, 'promo-cache');
 
 function chaveZoomPromo(deal) {
   const d = deal || {};
-  const base = 'zoom' + PROMO_ZOOM_W + 'x' + PROMO_ZOOM_CAPA_H + '+' + PROMO_ZOOM_FAIXA_H + '-setas|' +
+  const base = 'zoom-v79-' + PROMO_ZOOM_W + 'x' + PROMO_ZOOM_CAPA_H + '+' + PROMO_ZOOM_FAIXA_H + '-setas|' +
     [d.imagem || '', d.titulo || '', d.desconto || 0,
      d.precoAntigo || '', d.precoNovo || '', d.loja || ''].join('|');
   let h1 = 5381, h2 = 52711;
@@ -921,7 +1226,7 @@ function chaveZoomPromo(deal) {
 // Escapa texto pro drawtext do ffmpeg (: ' % \ sao especiais la dentro)
 function escaparDrawtextPromo(texto) {
   return String(texto || '')
-    .replace(/\\/g, '\\\\').replace(/:/g, '\\:').replace(/'/g, "\\'")
+    .replace(/\\/g, '\\\\').replace(/:/g, '\\:').replace(/'/g, '’')
     .replace(/\[/g, '\\[').replace(/\]/g, '\\]')
     .replace(/,/g, '\\,').replace(/;/g, '\\;');
 }
@@ -970,17 +1275,23 @@ function filtroZoomPromo(deal, fontfile) {
     f += seta('<', 36);
     f += seta('>', W - 175);
   }
-  return f + '[out]';
+  return f + ' [out]';
 }
 
 function executarFfmpegPromo(args) {
   return new Promise((resolve) => {
     let proc;
-    try { proc = spawn('ffmpeg', args, { stdio: 'ignore', windowsHide: true }); }
+    try { proc = spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true }); }
     catch (e) { return resolve(1); }
+    let err = '';
+    if (proc.stderr) proc.stderr.on('data', (d) => { err = (err + d.toString()).slice(-800); });
     const timer = setTimeout(() => { try { proc.kill('SIGKILL'); } catch (e) {} }, 25000);
     proc.on('error', () => { clearTimeout(timer); resolve(1); });
-    proc.on('close', (code) => { clearTimeout(timer); resolve(code == null ? 1 : code); });
+    proc.on('close', (code) => {
+      clearTimeout(timer);
+      if (code !== 0 && err.trim()) console.error('[PROMO] ffmpeg:', err.trim().split(/\r?\n/).slice(-3).join(' | '));
+      resolve(code == null ? 1 : code);
+    });
   });
 }
 
@@ -1121,7 +1432,23 @@ async function enviarPromo(channel, deals, indice, msgId, card, modo) {
   catch (e) { console.error('[PROMO] anexo solto recusado, uso container:', e.message); }
   return enviarComPrioridade(channel, payloadPromo(deals, indice, msgId, card, modo), 'normal');
 }
+function mensagemEhComponentsV2(msg) {
+  try {
+    if (!msg || !msg.flags) return false;
+    if (typeof msg.flags.has === 'function' && MessageFlags && MessageFlags.IsComponentsV2) {
+      return msg.flags.has(MessageFlags.IsComponentsV2);
+    }
+    const bits = Number(msg.flags.bitfield != null ? msg.flags.bitfield : msg.flags);
+    return !!(bits & 32768); // MessageFlags.IsComponentsV2
+  } catch (e) { return false; }
+}
 async function editarPromo(msg, deals, indice, card, modo) {
+  // v79: mensagem que ja e Components V2 NAO aceita content/embeds legados
+  // (MESSAGE_CANNOT_USE_LEGACY_FIELDS_WITH_COMPONENTS_V2 a cada 5s).
+  // Edita direto no container, sem tentar o payload plano antes.
+  if (mensagemEhComponentsV2(msg)) {
+    return msg.edit(payloadPromo(deals, indice, msg.id, card, modo));
+  }
   try { return await msg.edit(payloadPromoPlano(deals, indice, msg.id, card, modo)); }
   catch (e) { console.error('[PROMO] edit anexo recusado, uso container:', e.message); }
   return msg.edit(payloadPromo(deals, indice, msg.id, card, modo));
@@ -1152,6 +1479,7 @@ async function editarCarrosselPromo(msg, entrada, deps) {
     await editarPromo(msg, entrada.deals, i, card, null);
   } catch (e) {
     if (e && (e.code === 10008 || /unknown message/i.test(e.message || ''))) throw e;
+    if (mensagemEhComponentsV2(msg)) throw e; // V2 nao aceita content/embeds legados
     await msg.edit({
       content: '',
       embeds: embedsPromo(entrada.deals, i, null),
@@ -1417,7 +1745,7 @@ async function dailyPromoCheck() {
   }
 }
 
-client.once('ready', async () => {
+client.once('clientReady', async () => {
   console.log('[OK] Bot online como ' + client.user.tag + ' | v' + VERSAO_ATUAL + ' | PC: ' + NOME_PC);
   await iniciarRevezamento();
   verificarAtualizacao(false);
@@ -1434,7 +1762,7 @@ client.once('ready', async () => {
       if (!canal) continue;
       try {
         const msgs = await canal.messages.fetch({ limit: 100 });
-        const minhas = msgs.filter((m) => m.author.id === client.user.id);
+        const minhas = msgs.filter((m) => m.author.id === client.user.id && !ehMensagemPainel(m));
         for (const m of minhas.values()) await m.delete().catch(() => {});
         if (minhas.size) console.log('[LIMPEZA] Apaguei ' + minhas.size + ' mensagem(ns) velha(s) no #' + canal.name);
       } catch (e) { console.error('[LIMPEZA]', e.message); }
@@ -3783,9 +4111,17 @@ client.on('messageCreate', async (message) => {
   // v69: ignora TODAS as mensagens do proprio bot e qualquer coisa no
   // #golem-controle (heartbeat/estado nao geram XP, organizacao nem sync)
   if (message.author.id === client.user.id) {
-    if (/pedir|musica/.test(normTxt(message.channel.name || ''))) {
+    // Aviso de pin (type 6): apaga calado. Era ele que apagava o painel:
+    // painel criado -> pin -> aviso de pin entrava aqui como "mensagem nova
+    // do bot" e deletava a anterior (o painel). Vigia recriava em 1min,
+    // pinava de novo e o ciclo spammava notificacao no #pedir-musica.
+    if (message.type === 6) { message.delete().catch(() => {}); return; }
+    if (/pedir|musica/.test(normTxt(message.channel.name || '')) && !ehMensagemPainel(message)) {
       const anterior = ultimaMsgBot.get(message.channel.id);
-      if (anterior && anterior.id !== message.id) anterior.delete().catch(() => {});
+      if (anterior && anterior.id !== message.id &&
+          !painelMsgIds.has(anterior.id) && !ehMensagemPainel(anterior)) {
+        anterior.delete().catch(() => {});
+      }
       ultimaMsgBot.set(message.channel.id, message);
     }
     return;
@@ -3793,6 +4129,24 @@ client.on('messageCreate', async (message) => {
   if (nomeLimpoCanal(message.channel.name || '') === 'golem-controle') return;
   if (message.author.bot || !message.guild) return;
   if (!instanciaAtiva) return; // v67: PC reserva nao processa nada
+  // Vigia (ordem do Pedro, 2026-12-24): dono do servidor mandou mensagem
+  // em canal publico -> avisa o Pedrao_PH por DM. Nao le DM privada de
+  // ninguem, nao responde por ninguem. Trava anti-spam de 5 min.
+  try {
+    if (message.guild.ownerId === message.author.id &&
+        normTxt(message.author.username) !== 'pedrao ph' &&
+        Date.now() - (global.__ultimoAvisoDono || 0) > 5 * 60 * 1000) {
+      global.__ultimoAvisoDono = Date.now();
+      const pedrao = [...message.guild.members.cache.values()].find((m) =>
+        ['pedrao ph'].includes(normTxt(m.user.username)) ||
+        ['pedrao ph'].includes(normTxt(m.displayName || '')));
+      if (pedrao) {
+        const trecho = String(message.content || '').slice(0, 200);
+        pedrao.send('🔔 O dono mandou mensagem no #' + message.channel.name +
+          (trecho ? ': "' + trecho + '"' : ' (sem texto)')).catch(() => {});
+      }
+    }
+  } catch (e) {}
   try { registrarXp(message); } catch (e) {}
 
   // Sem organizador automatico (pedido do Pedro): mensagem fica onde foi
@@ -3807,8 +4161,9 @@ client.on('messageCreate', async (message) => {
   if (calledByName) content = content.replace(/^(eai|eae|oi|ola|fala|opa|hey|salve)?[, ]*golem[, ]*/i, '');
   const firstSpace = content.indexOf(' ');
   const firstWord = firstSpace === -1 ? content : content.slice(0, firstSpace);
-  const rest = firstSpace === -1 ? '' : content.slice(firstSpace + 1).trim();
-  const cmd = matchCommand(firstWord);
+  let rest = firstSpace === -1 ? '' : content.slice(firstSpace + 1).trim();
+  let cmd = matchCommand(firstWord);
+  let linkSemComando = null;
   const lower = content.toLowerCase();
   const session = sessions.get(message.guild.id);
 
@@ -3816,6 +4171,15 @@ client.on('messageCreate', async (message) => {
     // Apagar as proprias mensagens quando pedirem:
     // "apaga isso", "apaga sua mensagem", "apaga suas ultimas 5 mensagens"
     const norm = content.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+
+    // Link colado sem a palavra "tocar" (pedido do senhor): so no canal de
+    // pedir musica, so link de YouTube/YouTube Music/Spotify, e sem atropelar
+    // comando de verdade (fila/parar/apagar/... continuam mandando).
+    if (ehCanalPedirMusicaNome(message.channel.name) && cmd !== 'tocar' &&
+        !cmd && !/\b(apaga|apagar|deleta|deletar|remove|remover|tira|tirar|limpa|limpar)\b/.test(norm)) {
+      linkSemComando = extrairLinkMusica(content);
+      if (linkSemComando) { cmd = 'tocar'; rest = linkSemComando.url; }
+    }
 
     // "o que ta tocando?" e pergunta, nao pedido de musica
     if (/(o ?que|qual|que musica|ta tocando|esta tocando|tocando agora|tocando ai)/.test(norm) && /(tocando|agora)/.test(norm) && !/^(tocar|toca|play|bota|coloca)\b/.test(norm)) {
@@ -3852,7 +4216,7 @@ client.on('messageCreate', async (message) => {
     // "adiciona a musica X" e "da preferencia / toca agora X"
     const querPreferencia = /(preferencia|toca primeiro|tocar primeiro|na frente|toca agora|tocar agora|comeca a tocar|comecar a tocar)/.test(norm);
     const querAdicionar = /^(adiciona|adicionar|coloca|colocar|bota|botar|poe)\b/.test(norm) && /musica/.test(norm) && !/(playlist|plalist|plist)/.test(norm);
-    if (querPreferencia || querAdicionar) {
+    if ((querPreferencia || querAdicionar) && !(linkSemComando && linkSemComando.tipo === 'playlist')) {
       const s = await ensureSession(message);
       if (!s) return message.reply('Entra num canal de voz primeiro que eu vou atras.');
       const limpo = norm.replace(/[^a-z0-9 ]/g, '');
@@ -4193,10 +4557,17 @@ client.on('messageCreate', async (message) => {
       if (!voiceChannel) return message.reply('Entra num canal de voz primeiro que eu colo a playlist de **' + tema + '**.');
       const statusMsg = await message.reply('🎧 Procurando uma playlist de **' + tema + '**...');
       try {
-        const data = await runYtDlpJson(['--flat-playlist', '--dump-single-json', '--no-warnings', 'ytsearch30:' + tema + ' best songs playlist']);
-        const entries = (data.entries || []).filter((e) => e && e.id && !/(playlist|mix|greatest hits|compilation|full album|best songs|coletanea)/i.test(e.title || ''));
+        const data = await runYtDlpJson(['--flat-playlist', '--dump-single-json', '--no-warnings', 'ytsearch50:' + tema + ' official audio'], 120000);
+        const vistos = new Set();
+        const entries = (data.entries || []).filter((e) => {
+          if (!ehMusicaDeVerdade(e) || vistos.has(e.id)) return false;
+          const chave = String(e.title || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+          if (vistos.has(chave)) return false;
+          vistos.add(e.id); vistos.add(chave);
+          return true;
+        });
         if (!entries.length) return statusMsg.edit('Nao achei playlist de **' + tema + '**. Tenta outro nome.');
-        const tracks = entries.slice(0, 30).map((e) => ({ title: e.title || 'Sem titulo', url: 'https://www.youtube.com/watch?v=' + e.id, pedidoPor: message.author.id, pedidoPorNome: message.author.username }));
+        const tracks = entries.slice(0, 50).map((e) => ({ title: e.title || 'Sem titulo', url: 'https://www.youtube.com/watch?v=' + e.id, pedidoPor: message.author.id, pedidoPorNome: message.author.username }));
         const s = await ensureSession(message);
         if (!s) return statusMsg.edit('Nao consegui entrar no canal de voz.');
         const wasIdle = !s.current && s.queue.length === 0;
@@ -4254,7 +4625,7 @@ client.on('messageCreate', async (message) => {
       /(musica|playlist|fila|lista).{0,30}(numero|posicao|tocando|agora)/.test(norm) ||
       /^(ver|mostra|manda) (a )?(playlist|fila|lista)$/.test(norm) ||
       /^(a )?(lista|fila|playlist)( da (playlist|fila))?$/.test(norm);
-    if (perguntaFila) {
+    if (perguntaFila && !linkSemComando) {
       if (!session || (!session.current && !session.queue.length)) {
         return message.reply('Nao tem nada tocando agora, a fila ta vazia.');
       }
@@ -4356,7 +4727,11 @@ client.on('messageCreate', async (message) => {
       return message.reply('Entre em um canal de voz primeiro antes de usar `tocar`.');
     }
 
-    const statusMsg = await message.reply('Procurando...');
+    const statusMsg = await message.reply(linkSemComando
+      ? (linkSemComando.tipo === 'playlist'
+        ? '🎧 Playlist reconhecida: pegando ela inteira...'
+        : '🎵 Musica reconhecida: preparando...')
+      : 'Procurando...');
     let tracks;
     try {
       tracks = await resolveTracks(query);
@@ -4373,12 +4748,13 @@ client.on('messageCreate', async (message) => {
     s.queue.push(...tracks);
     if (!wasIdle) saveQueueState(message.guild.id);
 
+    const avisoPlaylist = tracks.aviso ? '\n' + tracks.aviso : '';
     if (tracks.length === 1) {
       await statusMsg.edit(wasIdle
-        ? { content: '', embeds: [embedSimples(COR.musica, '🎵 Entrando no canal ' + voiceChannel.name, 'Preparando **' + tracks[0].title + '**...')] }
-        : { content: '', embeds: [embedMusica(tracks[0], '➕ Adicionado na fila (posicao ' + s.queue.length + ')')] });
+        ? { content: '', embeds: [embedSimples(COR.musica, '🎵 Entrando no canal ' + voiceChannel.name, 'Preparando **' + tracks[0].title + '**...' + avisoPlaylist)] }
+        : { content: '', embeds: [embedSimples(COR.musica, '➕ Adicionado na fila (posicao ' + s.queue.length + ')', '**' + tracks[0].title + '**' + avisoPlaylist)] });
     } else {
-      await statusMsg.edit({ content: '', embeds: [embedSimples(COR.fila, '🎧 Playlist adicionada', '**' + tracks.length + ' musicas** entraram na fila.')] });
+      await statusMsg.edit({ content: '', embeds: [embedSimples(COR.fila, '🎧 Playlist adicionada', '**' + tracks.length + ' musicas** entraram na fila.' + avisoPlaylist)] });
     }
 
     if (wasIdle) playNext(message.guild.id);
@@ -5277,6 +5653,12 @@ function botoesMusica(session) {
       new ButtonBuilder().setCustomId('mus_fila').setLabel('Fila — ver e escolher').setEmoji('📜').setStyle(ButtonStyle.Success),
       new ButtonBuilder().setCustomId('mus_auto').setLabel(session && session.autoplay === false ? 'Automatico: DESLIGADO' : 'Automatico: LIGADO').setEmoji('🤖').setStyle(session && session.autoplay === false ? ButtonStyle.Secondary : ButtonStyle.Primary),
     ),
+    new ActionRowBuilder().addComponents(
+      new ButtonBuilder().setCustomId('mus_vol_menos').setLabel('Diminuir').setEmoji('🔉').setStyle(ButtonStyle.Secondary),
+      new ButtonBuilder().setCustomId('mus_vol_atual').setLabel(textoVolume(session)).setStyle(ButtonStyle.Secondary).setDisabled(true),
+      new ButtonBuilder().setCustomId('mus_vol_mais').setLabel('Aumentar').setEmoji('🔊').setStyle(ButtonStyle.Secondary),
+      new ButtonBuilder().setCustomId('mus_vol_mute').setLabel(session && session.mutado ? 'Desmutar' : 'Mutar').setEmoji(session && session.mutado ? '🔊' : '🔇').setStyle(session && session.mutado ? ButtonStyle.Success : ButtonStyle.Danger),
+    ),
   ];
 }
 
@@ -5297,6 +5679,197 @@ function menuMusica() {
   );
 }
 
+// ===== Componentes novos do Discord (17/12/2026): Overflow Menu + Collapsible =====
+// Overflow Menu: as 7 opcoes do antigo select "Menu do Golem" agrupadas
+// atras de um botao so (Fila / Servidor), sem remover nenhuma opcao.
+// Collapsible: o controle de volume abre/fecha na tela de cada pessoa,
+// comecando aberto pra nao esconder o que o Pedro aprovou.
+// Os dois exigem Components V2 (flag IS_COMPONENTS_V2), que desliga
+// content/embeds naquela mensagem: o painel vira Container vermelho com
+// texto, miniatura, botoes e os componentes novos. Se o Discord recusar
+// (ou a lib nao tiver os builders), cai pro painel antigo embed+select.
+// Painel em JSON puro da API do Discord: os builders Overflow/Collapsible
+// NAO existem no discord.js instalado no PC (erros.log: "sem
+// Overflow/Collapsible") — era por isso que o painel caia pro antigo e o
+// clique no volume estourava o tempo. JSON puro nao depende da lib.
+function overflowMenuMusica() {
+  const item = (valor, label, emoji, description, style) => ({
+    type: 26, custom_id: 'mus_menu:' + valor, label, description,
+    emoji: { name: emoji }, style: style || 1,
+  });
+  return {
+    type: 25, // Overflow Menu
+    groups: [
+      { label: 'Fila', components: [
+        item('embaralhar', 'Embaralhar a fila', '🔀', 'Mistura a ordem das proximas musicas'),
+        item('limpar', 'Limpar a fila', '🧹', 'Apaga as proximas, mantem a atual', 2),
+        item('playlist', 'Ver a playlist', '🎧', 'Mostra a escala e a lista completa'),
+      ]},
+      { label: 'Servidor', components: [
+        item('ranking', 'Ranking do servidor', '🏆', 'Quem tem mais XP'),
+        item('regras', 'Regras do servidor', '📜', 'As 12 regras e os castigos'),
+        item('promocoes', 'Promocoes de jogos', '🎮', 'Ofertas e jogos gratis de hoje'),
+        item('ajuda', 'Ajuda / comandos', '❓', 'O que da pra pedir pro Golem'),
+      ]},
+    ],
+  };
+}
+
+function painelMusicaAntigo(track, session) {
+  const embed = track
+    ? embedMusica(track, session && session.pausado ? '⏸️ Pausado' : null, session)
+    : embedSimples(COR.aviso, '⏹️ Fila acabou', 'Fico aqui no canal de voz esperando. Pede outra com `tocar <musica>` ou `cola uma playlist de <artista>`.' + (session ? '\n' + barraVolume(session) : ''));
+  return { embeds: [embed], components: [...botoesMusica(session), menuMusica()] };
+}
+
+function painelMusicaPayload(track, session) {
+  const linhas = botoesMusica(session); // [controles, fila+auto, volume]
+  const texto = track
+    ? '## ' + (session && session.pausado ? '⏸️ Pausado' : '🎵 Tocando agora') + '\n**' + String(track.title || '').slice(0, 300) + '**' +
+      (session ? '\n' + barraVolume(session) : '') +
+      '\n-# Golem • Servidor de Live' + (session ? ' • ' + textoVolume(session) : '')
+    : '## ⏹️ Fila acabou\nFico aqui no canal de voz esperando. Pede outra com `tocar <musica>` ou `cola uma playlist de <artista>`.' +
+      (session ? '\n' + barraVolume(session) : '') +
+      '\n-# Golem • Servidor de Live' + (session ? ' • ' + textoVolume(session) : '');
+  const thumb = track ? thumbYouTube(track.url) : null;
+  const cabeca = thumb
+    ? { type: 9, components: [{ type: 10, content: texto }],
+        accessory: { type: 11, media: { url: thumb } } }
+    : { type: 10, content: texto };
+  const container = {
+    type: 17, accent_color: COR.musica,
+    components: [
+      cabeca,
+      { type: 14, divider: true },
+      linhas[0].toJSON(), // pausar/continuar/proxima/parar
+      { type: 1, components: [
+        ...linhas[1].components.map((c) => c.toJSON()), // fila + automatico
+        overflowMenuMusica(), // ☰ Menu do Golem (7 opcoes agrupadas)
+      ]},
+      { type: 24, items: [{ // Collapsible do volume, comecando aberto
+        label: '🔊 ' + textoVolume(session),
+        description: 'Diminuir, aumentar e mutar — clica pra abrir/fechar',
+        expanded: true,
+        components: [linhas[2].toJSON()],
+      }]},
+    ],
+  };
+  return {
+    components: [container],
+    flags: (MessageFlags && MessageFlags.IsComponentsV2) || 32768,
+    embeds: [], content: '',
+  };
+}
+
+function ehMensagemPainel(m) {
+  if (!m || !client.user || !m.author || m.author.id !== client.user.id) return false;
+  if (painelMsgIds.has(m.id)) return true;
+  try { if (JSON.stringify(m.components || []).includes('mus_pausar')) return true; } catch (_) {}
+  const titulo = m.embeds && m.embeds[0] && m.embeds[0].title;
+  return /Tocando agora|Fila acabou|Pausado/.test(titulo || '');
+}
+function painelEhV2(msg) {
+  return !!(msg && msg.flags && MessageFlags && msg.flags.has && msg.flags.has(MessageFlags.IsComponentsV2));
+}
+// Painel FIXO (pedido do senhor): uma mensagem so no canal de musica,
+// editada no lugar a cada musica/clique e fixada (pin) pra achar sempre,
+// sem precisar digitar "fila". So recria se ela sumir de verdade.
+function enviarPainelMusica(session, track) {
+  if (!session || !session.textChannel) return Promise.resolve(null);
+  session.painelFila = (session.painelFila || Promise.resolve())
+    .then(() => atualizarPainelMusica(session, track))
+    .catch((e) => { console.error('[PAINEL]', e.message); return null; });
+  return session.painelFila;
+}
+async function atualizarPainelMusica(session, track) {
+  const canal = session.textChannel;
+  const registrar = (msg) => {
+    session.painelMsg = msg;
+    session.painelMsgId = msg.id;
+    session.painelChannelId = canal.id;
+    painelMsgIds.add(msg.id);
+    // SEM pin: pin gera aviso/notificacao no canal e era metade do spam.
+    return msg;
+  };
+  if (!session.painelMsg && session.painelMsgId &&
+      (!session.painelChannelId || session.painelChannelId === canal.id)) {
+    session.painelMsg = await canal.messages.fetch(session.painelMsgId).catch(() => null);
+  }
+  if (!session.painelMsg) {
+    // Adota o painel que ja estiver no canal e limpa duplicados/aviso de pin
+    // que o ciclo antigo espalhou (so nesta busca, nao a cada atualizacao).
+    const msgs = await canal.messages.fetch({ limit: 50 }).catch(() => null);
+    if (msgs) {
+      const paineis = [...msgs.values()].filter((m) => ehMensagemPainel(m));
+      session.painelMsg = paineis.find((m) => !painelEhV2(m)) || paineis[0] || null;
+      for (const m of msgs.values()) {
+        if (m.type === 6 && m.author && client.user && m.author.id === client.user.id) m.delete().catch(() => {});
+        else if (session.painelMsg && m.id !== session.painelMsg.id && paineis.includes(m)) {
+          painelMsgIds.delete(m.id); m.delete().catch(() => {});
+        }
+      }
+    }
+  }
+  if (session.painelMsg && session.painelMsg.channel && session.painelMsg.channel.id !== canal.id) {
+    const velha = session.painelMsg;
+    session.painelMsg = null;
+    painelMsgIds.delete(velha.id);
+    velha.delete().catch(() => {});
+  }
+  if (session.painelMsg) {
+    painelMsgIds.add(session.painelMsg.id);
+    if (painelEhV2(session.painelMsg)) {
+      // Components V2 (Overflow/Collapsible) nao renderiza os controles no
+      // cliente do senhor: painel "sumia" na tela dele. Troca UMA vez pelo
+      // painel embed+botoes que ele ja via, depois so edita no lugar.
+      if (Date.now() - (session.painelTrocaTentadaEm || 0) < 5 * 60 * 1000) return session.painelMsg;
+      session.painelTrocaTentadaEm = Date.now();
+      const nova = await enviarComPrioridade(canal, painelMusicaAntigo(track, session), 'silencioso').catch(() => null);
+      if (!nova) { console.error('[PAINEL] Troca do painel V2 falhou, mantendo o atual.'); return session.painelMsg; }
+      const velha = session.painelMsg;
+      painelMsgIds.delete(velha.id);
+      velha.delete().catch(() => {});
+      session.painelCriadoEm = Date.now();
+      return registrar(nova);
+    }
+    const editada = await session.painelMsg
+      .edit(aplicarPrioridadeNotificacao(painelMusicaAntigo(track, session), 'silencioso'))
+      .catch(() => null);
+    if (editada) return registrar(editada);
+    let existe = null; let erroFetch = null;
+    try { existe = await canal.messages.fetch(session.painelMsg.id); } catch (e) { erroFetch = e; }
+    if (existe) { console.error('[PAINEL] Nao consegui editar o painel, mantendo o atual.'); return registrar(existe); }
+    if (!erroFetch || erroFetch.code !== 10008) return session.painelMsg; // erro de rede != sumiu
+    painelMsgIds.delete(session.painelMsg.id);
+    session.painelMsg = null;
+    session.painelMsgId = null;
+  }
+  // Criar de verdade: no maximo uma vez a cada 90s, pra nunca virar spam.
+  if (Date.now() - (session.painelCriadoEm || 0) < 90 * 1000) return null;
+  const nova = await enviarComPrioridade(canal, painelMusicaAntigo(track, session), 'silencioso').catch(() => null);
+  if (!nova) { console.error('[PAINEL] Nao consegui criar o painel.'); return null; }
+  session.painelCriadoEm = Date.now();
+  return registrar(nova);
+}
+// Vigia do painel: se alguem apagar a mensagem, ela volta sozinha em ate 1min
+const vigiaPainel = setInterval(() => {
+  for (const session of sessions.values()) {
+    if (!session.current && !session.queue.length) continue;
+    if (!session.painelMsg) { enviarPainelMusica(session, session.current); continue; }
+    if (session.textChannel) {
+      session.textChannel.messages.fetch(session.painelMsg.id).catch((e) => {
+        if (!e || e.code !== 10008) return; // so recria se sumiu de verdade
+        if (Date.now() - (session.painelCriadoEm || 0) < 90 * 1000) return;
+        painelMsgIds.delete(session.painelMsg.id);
+        session.painelMsg = null;
+        session.painelMsgId = null;
+        enviarPainelMusica(session, session.current);
+      });
+    }
+  }
+}, 60000);
+if (vigiaPainel.unref) vigiaPainel.unref();
+
 function menuNumeros(session, numeroAtual) {
   return new ActionRowBuilder().addComponents(
     new StringSelectMenuBuilder()
@@ -5309,7 +5882,17 @@ function menuNumeros(session, numeroAtual) {
   );
 }
 
-client.on('interactionCreate', async (interaction) => {
+async function responderErroInteracao(interaction) {
+  try {
+    if (!interaction.isRepliable || !interaction.isRepliable()) return;
+    if (interaction.deferred && !interaction.replied) {
+      await interaction.editReply({ content: '⚠️ Deu um erro aqui, senhor. Tenta de novo.' }).catch(() => {});
+    } else if (!interaction.replied && !interaction.deferred) {
+      await interaction.reply({ content: '⚠️ Deu um erro aqui, senhor. Tenta de novo.', ephemeral: true }).catch(() => {});
+    }
+  } catch (_) {}
+}
+async function tratarInteracao(interaction) {
   if (!instanciaAtiva) {
     // v67 reserva: responde so pra nao dar erro no Discord, sem executar
     try { if (interaction.isRepliable && interaction.isRepliable()) await interaction.reply({ content: 'To de reserva nesse PC, outro Golem ta no comando agora.', ephemeral: true }); } catch (e) {}
@@ -5324,7 +5907,8 @@ client.on('interactionCreate', async (interaction) => {
       : cmd === 'organizar' ? 'organizar servidor'
       : cmd === 'limpar' ? 'limpa tudo'
       : cmd === 'convites' ? 'convites ' + (interaction.options.getString('texto') || '') : cmd;
-    await interaction.deferReply().catch(() => {});
+    const deferiu = await interaction.deferReply().then(() => true).catch(() => false);
+    if (!deferiu) return responderErroInteracao(interaction);
     const falsa = {
       author: interaction.user, member: interaction.member, guild: interaction.guild,
       channel: interaction.channel, content: texto, attachments: new Map(),
@@ -5363,8 +5947,12 @@ client.on('interactionCreate', async (interaction) => {
     playNext(interaction.guild.id);
     return interaction.reply({ content: '⭐ Tocando: **' + faixa.title + '**', ephemeral: true });
   }
-  if (interaction.isStringSelectMenu() && interaction.customId === 'mus_menu') {
-    const escolha = interaction.values[0];
+  const escolhaMenu = (interaction.isStringSelectMenu() && interaction.customId === 'mus_menu')
+    ? interaction.values[0]
+    : (interaction.customId && interaction.customId.startsWith('mus_menu:'))
+      ? interaction.customId.slice('mus_menu:'.length) : null;
+  if (escolhaMenu) {
+    const escolha = escolhaMenu;
     const session = sessions.get(interaction.guild.id);
     const chefe = ehChefe({ guild: interaction.guild, author: interaction.user, member: interaction.member });
     try {
@@ -5402,9 +5990,9 @@ client.on('interactionCreate', async (interaction) => {
         return interaction.editReply(msg ? msg.slice(0, 1900) : 'Nao achei promocao boa agora. Tenta mais tarde.');
       }
       if (escolha === 'ajuda') {
-        return interaction.reply({ content: '🎵 **Musica:** `tocar <nome/link>`, `cola uma playlist de <artista>`, `ver a playlist`, `tira a numero X`, `da preferencia pra X`, `pular`, `pausar`, `parar`\n🎮 **Servidor:** `regras`, `ranking`, `promocoes`, `duo <jogo>`, `nitro`, `impulsos`, `aniversario DD/MM`, `sugerir <texto>`, `status` (quem ta online), `organizar servidor` (chefes: so atualiza fotos/containers vermelhos, nao reorganiza canais/cargos), `limpa tudo` (chefes: zera o canal de uma vez), `enquete Pergunta? | opcao 1 | opcao 2`, `convites` (ranking/fontes), `meus convites`\n💬 **Conversa:** me chama pelo nome ou marca @Golem.\nSo quem pediu a musica pode pular/pausar/parar ela.', ephemeral: true });
+        return interaction.reply({ content: '🎵 **Musica:** `tocar <nome/link>`, `cola uma playlist de <artista>`, `ver a playlist`, `tira a numero X`, `da preferencia pra X`, `pular`, `pausar`, `parar` e botoes de volume (diminuir/aumentar/mutar) no painel\n🎮 **Servidor:** `regras`, `ranking`, `promocoes`, `duo <jogo>`, `nitro`, `impulsos`, `aniversario DD/MM`, `sugerir <texto>`, `status` (quem ta online), `organizar servidor` (chefes: so atualiza fotos/containers vermelhos, nao reorganiza canais/cargos), `limpa tudo` (chefes: zera o canal de uma vez), `enquete Pergunta? | opcao 1 | opcao 2`, `convites` (ranking/fontes), `meus convites`\n💬 **Conversa:** me chama pelo nome ou marca @Golem.\nSo quem pediu a musica pode pular/pausar/parar ela.', ephemeral: true });
       }
-    } catch (e) { console.error('[MENU]', e.message); }
+    } catch (e) { console.error('[MENU]', e.message); await responderErroInteracao(interaction); }
     return;
   }
 
@@ -5501,11 +6089,12 @@ client.on('interactionCreate', async (interaction) => {
     if (interaction.customId === 'mus_auto') {
       if (!session) return interaction.reply({ content: 'Nao tem sessao de musica agora.', ephemeral: true });
       session.autoplay = session.autoplay === false ? true : false;
+      enviarPainelMusica(session, session.current);
       if (session.autoplay && !session.current && !session.queue.length) playNext(interaction.guild.id);
       return interaction.reply({ content: session.autoplay ? '🤖 Modo automatico **LIGADO**: acabou a fila de voces, eu busco musica no hype sozinho.' : '🤖 Modo automatico **DESLIGADO**: so toca o que voces pedirem.', ephemeral: true });
     }
     if (interaction.customId === 'mus_fila' || interaction.customId.startsWith('mus_pagina_')) {
-      if (!session || !session.current) return interaction.reply({ content: 'Nao tem nada tocando.', ephemeral: true });
+      if (!session || (!session.current && !session.queue.length)) return interaction.reply({ content: 'Nao tem nada tocando.', ephemeral: true });
       const pagina = interaction.customId.startsWith('mus_pagina_') ? parseInt(interaction.customId.replace('mus_pagina_', ''), 10) : 0;
       const inicio = pagina * 4;
       const fatia = session.queue.slice(inicio, inicio + 4);
@@ -5524,7 +6113,7 @@ client.on('interactionCreate', async (interaction) => {
         if (inicio + 4 < session.queue.length) nav.addComponents(new ButtonBuilder().setCustomId('mus_pagina_' + (pagina + 1)).setLabel((inicio + 5) + '-' + Math.min(inicio + 8, session.queue.length) + ' ▶').setStyle(ButtonStyle.Primary));
         botoes.push(nav);
       }
-      const conteudo = '🎵 Tocando: **' + session.current.title + '**' + (fatia.length ? '\n👇 Clica na musica pra tocar agora:' : '\nFila vazia depois dessa.');
+      const conteudo = (session.current ? '🎵 Tocando: **' + session.current.title + '**' : '⏹️ Nada tocando agora.') + (fatia.length ? '\n👇 Clica na musica pra tocar agora:' : '\nFila vazia depois dessa.');
       if (interaction.customId.startsWith('mus_pagina_')) return interaction.update({ content: conteudo, components: botoes });
       return interaction.reply({ content: conteudo, components: botoes, ephemeral: true });
     }
@@ -5557,13 +6146,42 @@ client.on('interactionCreate', async (interaction) => {
       else { saveQueueState(interaction.guild.id); playNext(interaction.guild.id); }
       return interaction.reply({ content: '⭐ Tocando agora: **' + faixa.title + '**. A anterior volta como proxima.', ephemeral: true });
     }
+    if (interaction.customId === 'mus_vol_menos' || interaction.customId === 'mus_vol_mais' || interaction.customId === 'mus_vol_mute') {
+      if (!session) return interaction.reply({ content: 'Nao tem sessao de musica agora.', ephemeral: true });
+      if (session.current && !dono) return interaction.reply({ content: 'Essa musica foi pedida por **' + (session.current.pedidoPorNome || 'outra pessoa') + '**. So quem pediu mexe nos botoes.', ephemeral: true });
+      await interaction.deferUpdate().catch(() => {}); // confirma o clique em <3s
+      if (interaction.customId === 'mus_vol_mute') {
+        if (session.mutado) {
+          session.mutado = false;
+          if (!session.volume) session.volume = limitarVolume(session.volumeAntesMute || VOLUME_PADRAO);
+        } else {
+          session.volumeAntesMute = session.volume > 0 ? session.volume : VOLUME_PADRAO;
+          session.mutado = true;
+        }
+      } else {
+        const direcao = interaction.customId === 'mus_vol_mais' ? 1 : -1;
+        session.mutado = false;
+        session.volume = limitarVolume(session.volume + direcao * passoVolume(session.volume, direcao));
+      }
+      aplicarVolume(session);
+      salvarVolume(session);
+      saveQueueState(interaction.guild.id);
+      await enviarPainelMusica(session, session.current);
+      return;
+    }
     if (!session || !session.current) return interaction.reply({ content: 'Nao tem musica tocando.', ephemeral: true });
     if (!dono) return interaction.reply({ content: 'Essa musica foi pedida por **' + (session.current.pedidoPorNome || 'outra pessoa') + '**. So quem pediu mexe nos botoes.', ephemeral: true });
-    if (interaction.customId === 'mus_pausar') { session.player.pause(); if (session.currentStart) { session.currentOffset = (session.currentOffset || 0) + (Date.now() - session.currentStart) / 1000; session.currentStart = null; } return interaction.reply({ content: '⏸️ Pausado.', ephemeral: true }); }
-    if (interaction.customId === 'mus_continuar') { session.player.unpause(); session.currentStart = Date.now(); return interaction.reply({ content: '▶️ Continuando.', ephemeral: true }); }
+    if (interaction.customId === 'mus_pausar') { session.player.pause(); session.pausado = true; if (session.currentStart) { session.currentOffset = (session.currentOffset || 0) + (Date.now() - session.currentStart) / 1000; session.currentStart = null; } enviarPainelMusica(session, session.current); return interaction.reply({ content: '⏸️ Pausado.', ephemeral: true }); }
+    if (interaction.customId === 'mus_continuar') { session.player.unpause(); session.pausado = false; session.currentStart = Date.now(); enviarPainelMusica(session, session.current); return interaction.reply({ content: '▶️ Continuando.', ephemeral: true }); }
     if (interaction.customId === 'mus_pular') { const t = session.current.title; session.player.stop(); return interaction.reply({ content: '⏭️ Pulando: **' + t + '**', ephemeral: true }); }
     if (interaction.customId === 'mus_parar') { destroySession(interaction.guild.id); return interaction.reply({ content: '⏹️ Parei tudo e sai do canal de voz.', ephemeral: true }); }
-  } catch (e) { console.error('[BOTAO]', e.message); }
+  } catch (e) { console.error('[BOTAO]', e.message); await responderErroInteracao(interaction); }
+}
+client.on('interactionCreate', (interaction) => {
+  tratarInteracao(interaction).catch(async (e) => {
+    console.error('[INTERACAO]', e && e.message ? e.message : e);
+    await responderErroInteracao(interaction);
+  });
 });
 
 
@@ -5604,28 +6222,99 @@ async function acharCanalControle() {
   }
   return null;
 }
-async function ultimoHeartbeat() {
-  if (!canalControle) return null;
+// v79: cada PC tem a SUA mensagem de heartbeat (pc=<hostname>). Antes os
+// dois editavam a mesma mensagem e ultimoHeartbeat pegava a primeira que
+// aparecia (podia ser a do proprio PC), entao dois principais coexistiam.
+function heartbeatMaisRecenteOutroPC(lista, meuPc) {
+  let melhor = null;
+  for (const item of (lista || [])) {
+    if (!item || !item.hb || !item.hb.pc || item.hb.pc === meuPc) continue;
+    if (!melhor || Number(item.hb.ts) > Number(melhor.hb.ts)) melhor = item;
+  }
+  return melhor;
+}
+// Desempate deterministico entre dois principais: versao maior vence;
+// mesma versao, hostname menor (ordem alfabetica) vence. O perdedor cede
+// e para de bater heartbeat, entao nao oscila.
+function decidirCederPrincipal(meu, outro, agora) {
+  if (!outro || !outro.pc || outro.pc === meu.pc) return false;
+  if ((agora - (Number(outro.ts) || 0)) >= 60000) return false; // velho: nao cede
+  if (Number(outro.versao) !== Number(meu.versao)) return Number(outro.versao) > Number(meu.versao);
+  return String(outro.pc) < String(meu.pc);
+}
+async function lerHeartbeats() {
+  if (!canalControle) return [];
+  const lista = [];
   try {
     const msgs = await canalControle.messages.fetch({ limit: 50 });
     for (const m of msgs.values()) {
-      if (m.author.id !== client.user.id) continue;
+      if (!client.user || m.author.id !== client.user.id) continue;
       const hb = lerHeartbeat(m.content);
-      if (hb) return { hb, msg: m };
+      if (hb) lista.push({ hb, msg: m });
     }
   } catch (e) { console.error('[REVEZAMENTO] Erro lendo heartbeat:', e.message); }
-  return null;
+  return lista;
+}
+// Heartbeat mais recente de OUTRO PC (nunca o proprio).
+async function ultimoHeartbeat() {
+  return heartbeatMaisRecenteOutroPC(await lerHeartbeats(), NOME_PC);
+}
+async function mensagemHeartbeatPropria() {
+  const lista = await lerHeartbeats();
+  let melhor = null;
+  for (const item of lista) {
+    if (item.hb.pc !== NOME_PC) continue;
+    if (!melhor || Number(item.hb.ts) > Number(melhor.hb.ts)) melhor = item;
+  }
+  return melhor ? melhor.msg : null;
 }
 async function baterHeartbeat() {
   if (!canalControle || !instanciaAtiva) return;
   try {
+    if (!msgHeartbeat) msgHeartbeat = await mensagemHeartbeatPropria().catch(() => null);
     if (msgHeartbeat) await msgHeartbeat.edit(textoHeartbeat());
     else msgHeartbeat = await enviarComPrioridade(canalControle, textoHeartbeat(), 'silencioso');
   } catch (e) {
-    // mensagem apagada ou sem permissao: tenta postar de novo
+    msgHeartbeat = null;
     try { msgHeartbeat = await enviarComPrioridade(canalControle, textoHeartbeat(), 'silencioso'); }
     catch (e2) { console.error('[REVEZAMENTO] Heartbeat falhou:', e2.message); }
   }
+}
+// v79: principal cede pro outro PC vencedor e vira reserva de verdade
+// (para musica/sync/promo; o vigia assume de volta se o vencedor sumir).
+function cederComoReserva(outro) {
+  if (!instanciaAtiva) return;
+  instanciaAtiva = false;
+  jaAnunciouPrincipal = false;
+  console.log('[REVEZAMENTO] Outro PC principal detectado (' + outro.pc + ' v' + outro.versao +
+    '): cedo o comando e fico de reserva pra nao duplicar.');
+  try { for (const gid of [...sessions.keys()]) destroySession(gid, true); } catch (e) {}
+  definirPresenca();
+}
+// Limpa duplicados internos antigos (heartbeat/estado de reinicios passados),
+// mantendo so o mais novo de cada um. Nao toca em mensagem de pessoa.
+async function limparDuplicadosControle() {
+  if (!canalControle) return 0;
+  let n = 0;
+  try {
+    const msgs = await canalControle.messages.fetch({ limit: 50 });
+    const pcsHeartbeatVistos = new Set(); let viuEstado = false;
+    for (const m of msgs.values()) {
+      if (!client.user || m.author.id !== client.user.id) continue;
+      const texto = String(m.content || '');
+      if (texto.startsWith('GOLEM-HEARTBEAT')) {
+        const hb = lerHeartbeat(texto);
+        const pc = hb ? hb.pc : '?';
+        // v79: 1 heartbeat por PC (apagar o do outro quebrava o revezamento)
+        if (pcsHeartbeatVistos.has(pc)) { await m.delete().catch(() => {}); n++; }
+        else { pcsHeartbeatVistos.add(pc); if (pc === NOME_PC && !msgHeartbeat) msgHeartbeat = m; }
+      } else if (texto.startsWith('GOLEM-STATE')) {
+        if (viuEstado) { await m.delete().catch(() => {}); n++; }
+        else viuEstado = true;
+      }
+    }
+  } catch (_) {}
+  return n;
 }
 let indiceStatus = 0; // v73: gira a cada 5min
 let liveAgora = false; // v73: Twitch/TikTok ao vivo muda o status
@@ -5647,8 +6336,18 @@ async function assumirComoPrincipal(motivo) {
   await baixarEMesclarEstado(); // v68: pega XP/fila/etc do outro PC antes de operar
   console.log('[REVEZAMENTO] Assumi como principal (' + motivo + ').');
   await baterHeartbeat();
-  if (canalControle) limparAvisosTemporarios(canalControle).catch(() => {});
-  if (canalControle && !jaAnunciouPrincipal) { jaAnunciouPrincipal = true; enviarTemporario(canalControle, '✅ Golem v' + VERSAO_ATUAL + ' assumiu no PC **' + NOME_PC + '** (' + motivo + ').', TEMPO_AVISO.medio).catch(() => {}); }
+  if (canalControle) { limparDuplicadosControle().catch(() => {}); limparAvisosTemporarios(canalControle).catch(() => {}); }
+  if (canalControle && !jaAnunciouPrincipal) {
+    jaAnunciouPrincipal = true;
+    const regAvisos = lerRegistroAvisos();
+    if (decidirAvisoOnline(regAvisos, Date.now(), motivo, VERSAO_ATUAL)) {
+      regAvisos.onlineEm = Date.now(); regAvisos.onlineVersao = VERSAO_ATUAL; regAvisos.onlinePc = NOME_PC;
+      gravarRegistroAvisos(regAvisos);
+      enviarTemporario(canalControle, '✅ Golem v' + VERSAO_ATUAL + ' assumiu no PC **' + NOME_PC + '** (' + motivo + ').', TEMPO_AVISO.medio).catch(() => {});
+    } else {
+      console.log('[REVEZAMENTO] Reinicio sem anuncio no canal (trava anti-spam de aviso online).');
+    }
+  }
   iniciarSyncEstado();
   try { iniciarPromoAutomatica(); } catch (e) {} // retoma carrossel mais novo
   try { reativarDuos(); } catch (e) {}
@@ -5727,8 +6426,23 @@ async function iniciarRevezamento() {
   setInterval(async () => {
     try {
       if (instanciaAtiva) {
+        // v79: se outro PC tambem virou principal, o perdedor do desempate
+        // cede (antes principal nunca voltava a reserva = duplicacao).
+        const outroHb = await ultimoHeartbeat();
+        if (outroHb && decidirCederPrincipal(
+          { pc: NOME_PC, versao: VERSAO_ATUAL }, outroHb.hb, Date.now())) {
+          if (outroHb.hb.versao > VERSAO_ATUAL) {
+            atualizacaoPendente = Math.max(atualizacaoPendente, outroHb.hb.versao);
+            verificarAtualizacao(true);
+          }
+          cederComoReserva(outroHb.hb);
+          return;
+        }
         await baterHeartbeat();
-  if (canalControle) limparAvisosTemporarios(canalControle).catch(() => {});
+        if (canalControle && Date.now() - (global.__ultimaLimpezaAvisos || 0) > 5 * 60 * 1000) {
+          global.__ultimaLimpezaAvisos = Date.now();
+          limparAvisosTemporarios(canalControle).catch(() => {});
+        }
         // v71: se outro PC mais novo apareceu, forca atualizacao (sem derrubar a musica no meio)
         const s2 = await sinalVersaoOutroPC();
         if (s2 && s2.versao > VERSAO_ATUAL && (Date.now() - s2.ts) < 60000) {
@@ -5955,6 +6669,12 @@ function agendarRetryAtualizacao() {
   timerRetryAtualizacao = setTimeout(() => { timerRetryAtualizacao = null; verificarAtualizacao(true); }, espera);
   if (timerRetryAtualizacao.unref) timerRetryAtualizacao.unref();
 }
+// v79: manifesto sem url nao quebra mais: monta a URL raw pelo arquivo.
+function urlDoManifesto(man) {
+  if (man && man.url) return String(man.url);
+  const arquivo = (man && man.arquivo) ? String(man.arquivo) : 'index.js';
+  return 'https://raw.githubusercontent.com/Phadc5/golem-bot/main/' + arquivo;
+}
 async function verificarAtualizacao(forcar) {
   if (checandoAtualizacao) return atualizacaoPendente > VERSAO_ATUAL;
   // v71: em backoff, gate/vigia nao martelam o manifesto (so comando manual fura)
@@ -5970,19 +6690,23 @@ async function verificarAtualizacao(forcar) {
     if (!r.ok) throw new Error('HTTP ' + r.status + ' no manifesto');
     const man = await r.json();
     const nova = parseInt(man.versao, 10);
-    if (!nova || nova <= VERSAO_ATUAL || !man.url) {
+    if (!nova || nova <= VERSAO_ATUAL) {
       falhasAtualizacao = 0;
       console.log('[ATUALIZACAO] Ja estou na v' + VERSAO_ATUAL + ' (manifesto: v' + (man.versao || '?') + ').');
       return false;
     }
+    man.url = urlDoManifesto(man);
     atualizacaoPendente = Math.max(atualizacaoPendente, nova);
     console.log('[ATUALIZACAO] Versao nova OBRIGATORIA: v' + nova + ' (atual v' + VERSAO_ATUAL + '). ' + (man.notas || ''));
     if ((tentativasAtualizacao[nova] || 0) >= 3) {
       console.error('[ATUALIZACAO] Anti-loop: ja tentei atualizar pra v' + nova + ' 3x neste processo. Paro de tentar ate reiniciar na mao.');
       return true;
     }
-    if (atualizacaoAvisada !== nova) {
+    const regAvisosUpd = lerRegistroAvisos();
+    if (atualizacaoAvisada !== nova && decidirAvisoAtualizacao(regAvisosUpd, nova)) {
       atualizacaoAvisada = nova;
+      regAvisosUpd.atualizacaoVersao = nova; regAvisosUpd.atualizacaoEm = Date.now();
+      gravarRegistroAvisos(regAvisosUpd);
       for (const guild of client.guilds.cache.values()) {
         const canal = canalControle || canalPorNome(guild, /so-para-adm|so para adm/); // log so canal privado
         if (canal) {
