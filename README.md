@@ -50,18 +50,13 @@
 ---
 
 <!-- AUTO:NOVIDADES:INICIO -->
-## 🆕 Novidades da versão atual — v83
+## 🆕 Novidades da versão atual — v85
 
-> 🤖 Quem atualizou esta página foi o próprio Golem: quando uma versão nova sai, ele mesmo traz a novidade para cá. Um robô lê o `versao.json` deste repositório de hora em hora (e na hora em que sai versão nova) e reescreve esta seção. A versão de hoje é a do selo no topo.
+### ✨ O que chegou na v85
 
-### ✨ O que chegou na v83
-
-- 🎛️ **Golem Play profissional**: janela nova com status, versão, atualização e quem está no comando, botão grande de ligar e oito funções que funcionam de verdade — reiniciar, procurar atualização, abrir o #pedir-musica, abrir a pasta, ver erros, trocar chaves, ligar com o Windows e fazer backup — com registro do que aconteceu.
-- 📌 **Lista permanente por usuário**: cada pessoa guarda as suas músicas, com fotinha e nome certinho, toca uma ou a lista inteira; o maisinho ➕ guarda a música que está tocando na sua lista.
-- 🎵 **Painel novo, compacto e certinho**: foto grande da música, nome em destaque, progresso, quem pediu e qual é a próxima, com cinco fileiras cheias de botões — anterior, voltar/avançar 10s, repetir, embaralhar, letra, votar para pular, música parecida e mais.
-- ☰ **Menu do Golem**: histórico das últimas tocadas, salvar a fila inteira na lista, modo live (volume abaixa quando o dono fala), ranking da galera e pedido por voz falando "Golem, toca..." (desligado por padrão, só chefes ligam).
-- 🧹 **#pedir-musica limpo**: o comando é executado e a escrita some, sem acumular; o painel continua aparecendo.
-- ⬇ **Atualização automática de verdade**: sem popup para apertar, confere ao ligar e a cada 5 minutos, com conferência de segurança do arquivo e volta atrás se algo der errado. As chaves ficam só no seu PC, nunca sobem.
+- 🎵 **Painel novo aparecendo de verdade**: a edição do painel era recusada pelo Discord e o layout antigo ficava preso; agora edita do jeito certo e, se algo falhar, troca por um painel novo.
+- 📌 **Painel sempre fixo e ativo**: um painel só no #pedir-musica, nunca some sozinho; quando começa outra música, o painel novo aparece na frente e o antigo sai, nunca ficam dois.
+- 🎛️ E continua tudo da v83/v84: Golem Play profissional com oito funções, lista permanente por usuário, maisinho ➕, painel compacto com foto grande e cinco fileiras, histórico, salvar fila, modo live, ranking, pedido por voz e atualização automática sem popup.
 <!-- AUTO:NOVIDADES:FIM -->
 
 ---

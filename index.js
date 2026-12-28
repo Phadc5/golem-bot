@@ -105,7 +105,7 @@ const SO_NUVEM = MODO === 'nuvem';
 const SO_PC = MODO === 'pc';
 
 // ===== v67: versao, atualizacao com aviso e revezamento entre PCs =====
-const VERSAO_ATUAL = 83;
+const VERSAO_ATUAL = 85;
 // TROCAR se o repositorio mudar: manifesto publico {versao, url, notas, sha256?}
 // v83: sha256 opcional no manifesto; se vier, o codigo baixado e conferido.
 const URL_ATUALIZACAO = process.env.GOLEM_URL_ATUALIZACAO || 'https://raw.githubusercontent.com/Phadc5/golem-bot/main/versao.json';
@@ -1348,7 +1348,9 @@ function playNext(guildId) {
   session.currentStart = Date.now();
   console.log('[TOCANDO] ' + track.title + (session.currentOffset ? ' (continuando de ' + session.currentOffset + 's)' : ''));
   if (session.textChannel) {
-    enviarPainelMusica(session, track);
+    // Regra do senhor: painel sempre fixo/ativo; so sai do lugar quando
+    // comeca outra musica — painel novo na frente, antigo removido.
+    enviarPainelMusica(session, track, { novaMusica: true });
   }
 
   const ytdlp = spawn('yt-dlp', [
@@ -6632,7 +6634,7 @@ function botoesMusica(session) {
     ),
     new ActionRowBuilder().addComponents(
       btn('mus_minha_lista', 'Minha lista', '📌'),
-      btn('mus_menu_abrir', 'Menu do Golem', '☰'),
+      btn('mus_menu_abrir', '☰ Menu do Golem', null),
       btn('mus_guardar', 'Guardar link', '➕', ButtonStyle.Primary),
       btn('mus_menu_playlist', 'Playlist', '🎧'),
       btn('mus_menu_ajuda', 'Ajuda', '❓'),
@@ -6760,17 +6762,24 @@ function ehMensagemPainel(m) {
 function painelEhV2(msg) {
   return !!(msg && msg.flags && MessageFlags && msg.flags.has && msg.flags.has(MessageFlags.IsComponentsV2));
 }
-// Painel FIXO (pedido do senhor): uma mensagem so no canal de musica,
-// editada no lugar a cada musica/clique e fixada (pin) pra achar sempre,
-// sem precisar digitar "fila". So recria se ela sumir de verdade.
-function enviarPainelMusica(session, track) {
+// Painel FIXO (regra do senhor): um painel so, sempre presente e ativo
+// no #pedir-musica, nunca some sozinho. So sai do lugar quando comeca
+// outra musica: painel novo na frente e o antigo removido, nunca dois.
+// Sem musica nova, edita no lugar (progresso/cliques).
+function detalheErroPainel(e) {
+  if (!e) return 'sem detalhe';
+  let extra = '';
+  try { if (e.rawError && e.rawError.errors) extra = ' ' + JSON.stringify(e.rawError.errors).slice(0, 400); } catch (_) {}
+  return (e.code || '') + ' ' + (e.message || e) + extra;
+}
+function enviarPainelMusica(session, track, opcoes) {
   if (!session || !session.textChannel) return Promise.resolve(null);
   session.painelFila = (session.painelFila || Promise.resolve())
-    .then(() => atualizarPainelMusica(session, track))
-    .catch((e) => { console.error('[PAINEL]', e.message); return null; });
+    .then(() => atualizarPainelMusica(session, track, opcoes))
+    .catch((e) => { console.error('[PAINEL]', detalheErroPainel(e)); return null; });
   return session.painelFila;
 }
-async function atualizarPainelMusica(session, track) {
+async function atualizarPainelMusica(session, track, opcoes) {
   const canal = session.textChannel;
   const registrar = (msg) => {
     session.painelMsg = msg;
@@ -6821,13 +6830,47 @@ async function atualizarPainelMusica(session, track) {
       session.painelCriadoEm = Date.now();
       return registrar(nova);
     }
+    // Musica nova (regra do senhor): painel novo na frente e o antigo
+    // sai, pra nunca ficarem dois. Se o novo nao sair, edita o antigo
+    // no lugar — o canal nunca fica sem painel.
+    if (opcoes && opcoes.novaMusica && Date.now() - (session.painelCriadoEm || 0) >= 5000) {
+      let erroNovo = null;
+      const nova = await enviarComPrioridade(canal, painelMusicaAntigo(track, session), 'silencioso')
+        .catch((e) => { erroNovo = e; return null; });
+      if (nova) {
+        const velha = session.painelMsg;
+        painelMsgIds.delete(velha.id);
+        velha.delete().catch(() => {});
+        session.painelCriadoEm = Date.now();
+        return registrar(nova);
+      }
+      console.error('[PAINEL] Painel novo da musica falhou (' + detalheErroPainel(erroNovo) + '), editando o atual no lugar.');
+    }
+    // v84: editar NAO aceita suppressNotifications/flags de envio — o
+    // Discord recusava a edicao e o painel antigo ficava preso (layout
+    // novo nao aparecia). Edita limpo, sem flag de envio.
+    const payloadEdicao = painelMusicaAntigo(track, session);
+    payloadEdicao.allowedMentions = { parse: [] };
+    let erroEdicao = null;
     const editada = await session.painelMsg
-      .edit(aplicarPrioridadeNotificacao(painelMusicaAntigo(track, session), 'silencioso'))
-      .catch(() => null);
+      .edit(payloadEdicao)
+      .catch((e) => { erroEdicao = e; return null; });
     if (editada) return registrar(editada);
     let existe = null; let erroFetch = null;
     try { existe = await canal.messages.fetch(session.painelMsg.id); } catch (e) { erroFetch = e; }
-    if (existe) { console.error('[PAINEL] Nao consegui editar o painel, mantendo o atual.'); return registrar(existe); }
+    if (existe) {
+      console.error('[PAINEL] Edicao falhou (' + detalheErroPainel(erroEdicao) + '), trocando o painel por um novo.');
+      // Painel preso nao pode esconder o layout novo: troca UMA vez a
+      // cada 5min por um painel novo e apaga o velho.
+      if (Date.now() - (session.painelTrocaTentadaEm || 0) < 5 * 60 * 1000) return registrar(existe);
+      session.painelTrocaTentadaEm = Date.now();
+      const nova = await enviarComPrioridade(canal, painelMusicaAntigo(track, session), 'silencioso').catch(() => null);
+      if (!nova) return registrar(existe);
+      painelMsgIds.delete(existe.id);
+      existe.delete().catch(() => {});
+      session.painelCriadoEm = Date.now();
+      return registrar(nova);
+    }
     if (!erroFetch || erroFetch.code !== 10008) return session.painelMsg; // erro de rede != sumiu
     painelMsgIds.delete(session.painelMsg.id);
     session.painelMsg = null;
@@ -6835,8 +6878,10 @@ async function atualizarPainelMusica(session, track) {
   }
   // Criar de verdade: no maximo uma vez a cada 90s, pra nunca virar spam.
   if (Date.now() - (session.painelCriadoEm || 0) < 90 * 1000) return null;
-  const nova = await enviarComPrioridade(canal, painelMusicaAntigo(track, session), 'silencioso').catch(() => null);
-  if (!nova) { console.error('[PAINEL] Nao consegui criar o painel.'); return null; }
+  let erroCriar = null;
+  const nova = await enviarComPrioridade(canal, painelMusicaAntigo(track, session), 'silencioso')
+    .catch((e) => { erroCriar = e; return null; });
+  if (!nova) { console.error('[PAINEL] Nao consegui criar o painel: ' + detalheErroPainel(erroCriar)); return null; }
   session.painelCriadoEm = Date.now();
   return registrar(nova);
 }
@@ -6851,7 +6896,8 @@ const vigiaProgresso = setInterval(() => {
 if (vigiaProgresso.unref) vigiaProgresso.unref();
 const vigiaPainel = setInterval(() => {
   for (const session of sessions.values()) {
-    if (!session.current && !session.queue.length) continue;
+    // Regra do senhor: painel sempre presente e ativo, mesmo sem musica.
+    if (!session.textChannel) continue;
     if (!session.painelMsg) { enviarPainelMusica(session, session.current); continue; }
     if (session.textChannel) {
       session.textChannel.messages.fetch(session.painelMsg.id).catch((e) => {
