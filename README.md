@@ -52,6 +52,8 @@
 <!-- AUTO:NOVIDADES:INICIO -->
 ## 🆕 Novidades da versão atual — v87
 
+> 🤖 Quem atualizou esta página foi o próprio Golem: quando uma versão nova sai, ele mesmo traz a novidade para cá. Um robô lê o `versao.json` deste repositório de hora em hora (e na hora em que sai versão nova) e reescreve esta seção. A versão de hoje é a do selo no topo.
+
 ### ✨ O que chegou na v87
 
 - 🎙️ **Pedido por voz entende de todo jeito**: sinônimos e frases soltas ("coloca", "bota", "põe", "pula", "segura", "mais alto", "favorita essa"...), com inteligência gratuita (Groq/Gemini) de reserva interpretando a intenção quando a frase não casa — sem chave nova, sem custo.
