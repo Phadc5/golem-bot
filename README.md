@@ -52,6 +52,8 @@
 <!-- AUTO:NOVIDADES:INICIO -->
 ## 🆕 Novidades da versão atual — v85
 
+> 🤖 Quem atualizou esta página foi o próprio Golem: quando uma versão nova sai, ele mesmo traz a novidade para cá. Um robô lê o `versao.json` deste repositório de hora em hora (e na hora em que sai versão nova) e reescreve esta seção. A versão de hoje é a do selo no topo.
+
 ### ✨ O que chegou na v85
 
 - 🎵 **Painel novo aparecendo de verdade**: a edição do painel era recusada pelo Discord e o layout antigo ficava preso; agora edita do jeito certo e, se algo falhar, troca por um painel novo.
