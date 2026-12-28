@@ -52,6 +52,8 @@
 <!-- AUTO:NOVIDADES:INICIO -->
 ## 🆕 Novidades da versão atual — v117
 
+> 🤖 Quem atualizou esta página foi o próprio Golem: quando uma versão nova sai, ele mesmo traz a novidade para cá. Um robô lê o `versao.json` deste repositório de hora em hora (e na hora em que sai versão nova) e reescreve esta seção. A versão de hoje é a do selo no topo.
+
 ### ✨ O que chegou na v117 (v89–v117)
 
 - 🎙️ **Pedido por voz refeito e obediente**: captura e processamento separados, fila única de transcrição — comando curto passa na frente de conversa longa, fala velha é descartada e nenhuma fala do dono fica picotada disputando com as outras. Em dúvida, ele **confirma antes de tocar** ("toco essa?") em vez de tocar música aleatória, e "sim, toca" falado confirma sem precisar repetir "Golem".
