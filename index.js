@@ -103,7 +103,7 @@ const SO_NUVEM = MODO === 'nuvem';
 const SO_PC = MODO === 'pc';
 
 // ===== v67: versao, atualizacao com aviso e revezamento entre PCs =====
-const VERSAO_ATUAL = 80;
+const VERSAO_ATUAL = 81;
 // TROCAR se o repositorio mudar: manifesto publico {versao, url, notas}
 const URL_ATUALIZACAO = process.env.GOLEM_URL_ATUALIZACAO || 'https://raw.githubusercontent.com/Phadc5/golem-bot/main/versao.json';
 const NOME_PC = require('os').hostname();
@@ -127,7 +127,8 @@ let ultimoMemeAtual = ''; // espelho em memoria do ultimo-meme.txt (pra mescla)
 let ultimoHashEstado = ''; // v69: nao republica estado igual
 let jaAnunciouPrincipal = false;
 let assumiuPrincipalEm = 0; // v80: pedido de comando so vale se mais novo que isto
-let pediuComandoAoLigar = false; // v69: anuncio de assumir 1x por processo
+let pediuComandoAoLigar = false; // v81: ligou, pediu o comando e ainda e reserva
+let ultimoPedidoComandoEm = 0; // v81: re-pede a cada 90s ate assumir
 let erroAtualizacaoLogado = false; // v69: falha de manifesto loga 1x e recua
 let ultimaChecagemAtualizacao = 0;
 
@@ -6253,7 +6254,10 @@ async function lerHeartbeats() {
     for (const m of msgs.values()) {
       if (!client.user || m.author.id !== client.user.id) continue;
       const hb = lerHeartbeat(m.content);
-      if (hb) lista.push({ hb, msg: m });
+      // v81: relogio do outro PC pode estar atrasado (IVAN16 ~13min em
+      // 27/12): frescor vale pelo horario do SERVIDOR Discord (edicao da
+      // mensagem), nunca pelo ts escrito pelo PC dele.
+      if (hb) { hb.ts = m.editedTimestamp || m.createdTimestamp || hb.ts; lista.push({ hb, msg: m }); }
     }
   } catch (e) { console.error('[REVEZAMENTO] Erro lendo heartbeat:', e.message); }
   return lista;
@@ -6277,6 +6281,8 @@ async function ultimoPedidoAssumirOutroPC() {
     for (const m of msgs.values()) {
       if (!client.user || m.author.id !== client.user.id) continue;
       const p = lerPedidoAssumir(m.content);
+      // v81: idem pedido: horario do servidor, nao o relogio do outro PC.
+      if (p) p.ts = m.createdTimestamp || p.ts;
       if (p && p.pc !== NOME_PC && (!melhor || p.ts > melhor.ts)) melhor = p;
     }
   } catch (e) { console.error('[REVEZAMENTO] Erro lendo pedido de comando:', e.message); }
@@ -6288,8 +6294,9 @@ function decidirCederPorPedido(pedido, assumiuEm, agora) {
   return (agora - Number(pedido.ts)) < 5 * 60 * 1000;
 }
 async function pedirComandoAoLigar() {
-  if (pediuComandoAoLigar || !canalControle) return;
+  if (!canalControle) return;
   pediuComandoAoLigar = true;
+  ultimoPedidoComandoEm = Date.now();
   try {
     await enviarComPrioridade(canalControle,
       'GOLEM-ASSUMIR pc=' + NOME_PC + ' versao=' + VERSAO_ATUAL + ' ts=' + Date.now(), 'silencioso');
@@ -6373,6 +6380,7 @@ function definirPresenca() {
 async function assumirComoPrincipal(motivo) {
   if (instanciaAtiva) return; // v69: idempotente, nao reassume em loop
   instanciaAtiva = true;
+  pediuComandoAoLigar = false; // v81: assumiu, nao re-pede (sem roubar de volta)
   assumiuPrincipalEm = Date.now();
   definirPresenca();
   await baixarEMesclarEstado(); // v68: pega XP/fila/etc do outro PC antes de operar
@@ -6421,10 +6429,11 @@ async function sinalVersaoOutroPC() {
     for (const m of msgs.values()) {
       if (m.author.id !== client.user.id) continue;
       const hb = lerHeartbeat(m.content);
+      if (hb) hb.ts = m.editedTimestamp || m.createdTimestamp || hb.ts; // v81 servidor
       if (hb && hb.pc !== NOME_PC && (!melhor || hb.versao > melhor.versao)) melhor = hb;
       const ms = String(m.content || '').match(/GOLEM-STATE pc=(\S+) versao=(\d+) atualizadoEm=(\d+)/);
       if (ms && ms[1] !== NOME_PC) {
-        const est = { pc: ms[1], versao: parseInt(ms[2], 10), ts: parseInt(ms[3], 10) };
+        const est = { pc: ms[1], versao: parseInt(ms[2], 10), ts: m.editedTimestamp || m.createdTimestamp || parseInt(ms[3], 10) }; // v81 servidor
         if (!melhor || est.versao > melhor.versao) melhor = est;
       }
     }
@@ -6500,6 +6509,11 @@ async function iniciarRevezamento() {
           verificarAtualizacao(true);
         }
         return;
+      }
+      // v81: pediu ao ligar e continua reserva (principal nao cedeu ou
+      // pedido se perdeu): re-pede a cada 90s ate assumir.
+      if (pediuComandoAoLigar && Date.now() - ultimoPedidoComandoEm > 90000) {
+        await pedirComandoAoLigar();
       }
       const u = await ultimoHeartbeat();
       const s3 = await sinalVersaoOutroPC();

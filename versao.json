@@ -1,7 +1,7 @@
 {
-  "versao": 80,
+  "versao": 81,
   "arquivo": "index.js",
   "url": "https://raw.githubusercontent.com/Phadc5/golem-bot/main/index.js",
-  "notas": "v80: revezamento com pedido de passagem (quem liga assume, o outro cede), card de promocao corrigido e campo recusado pelo Discord removido.",
-  "novidades": "### ✨ O que chegou na v80\n\n- 🔄 **Revezamento com pedido de passagem**: quem liga o Golem agora assume o comando e o outro PC cede sozinho, sem ficar preso de reserva enquanto o outro estiver ligado.\n- 🎮 **Card de promoção corrigido**: o card gigante de promoção voltou a ser gerado sem erro.\n- 🧩 **Campo recusado pelo Discord removido**: os painéis novos não mandam mais o campo que o Discord rejeitava."
+  "notas": "v81: revezamento usa o horario do servidor Discord (relogio do PC atrasado nao trava mais a passagem) e a reserva re-pede o comando a cada 90s ate assumir.",
+  "novidades": "### ✨ O que chegou na v81\n\n- 🕐 **Relógio do PC não trava mais o revezamento**: a passagem de comando agora usa o horário do servidor do Discord, então mesmo com o relógio do computador atrasado o pedido de assumir é aceito.\n- 🔁 **Reserva insiste até assumir**: quem ligou e ficou de reserva re-pede o comando a cada 90 segundos até assumir, sem precisar religar."
 }

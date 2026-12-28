@@ -50,15 +50,14 @@
 ---
 
 <!-- AUTO:NOVIDADES:INICIO -->
-## 🆕 Novidades da versão atual — v80
+## 🆕 Novidades da versão atual — v81
 
 > 🤖 Quem atualizou esta página foi o próprio Golem: quando uma versão nova sai, ele mesmo traz a novidade para cá. Um robô lê o `versao.json` deste repositório de hora em hora (e na hora em que sai versão nova) e reescreve esta seção. A versão de hoje é a do selo no topo.
 
-### ✨ O que chegou na v80
+### ✨ O que chegou na v81
 
-- 🔄 **Revezamento com pedido de passagem**: quem liga o Golem agora assume o comando e o outro PC cede sozinho, sem ficar preso de reserva enquanto o outro estiver ligado.
-- 🎮 **Card de promoção corrigido**: o card gigante de promoção voltou a ser gerado sem erro.
-- 🧩 **Campo recusado pelo Discord removido**: os painéis novos não mandam mais o campo que o Discord rejeitava.
+- 🕐 **Relógio do PC não trava mais o revezamento**: a passagem de comando agora usa o horário do servidor do Discord, então mesmo com o relógio do computador atrasado o pedido de assumir é aceito.
+- 🔁 **Reserva insiste até assumir**: quem ligou e ficou de reserva re-pede o comando a cada 90 segundos até assumir, sem precisar religar.
 <!-- AUTO:NOVIDADES:FIM -->
 
 ---
