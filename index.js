@@ -18,6 +18,7 @@ function registrarErro(args) {
       .replace(/(token|api[_-]?key|senha|password|secret)\s*[:=]\s*\S+/gi, '$1=[escondido]')
       .slice(0, 4000);
     fs.appendFileSync(errosLogPath, '[' + new Date().toISOString() + '] ' + texto + '\n');
+    if (typeof contarErroRepetido === 'function') contarErroRepetido(texto);
   } catch (_) {}
 }
 const consoleErrorOriginal = console.error.bind(console);
@@ -103,7 +104,7 @@ const SO_NUVEM = MODO === 'nuvem';
 const SO_PC = MODO === 'pc';
 
 // ===== v67: versao, atualizacao com aviso e revezamento entre PCs =====
-const VERSAO_ATUAL = 81;
+const VERSAO_ATUAL = 82;
 // TROCAR se o repositorio mudar: manifesto publico {versao, url, notas}
 const URL_ATUALIZACAO = process.env.GOLEM_URL_ATUALIZACAO || 'https://raw.githubusercontent.com/Phadc5/golem-bot/main/versao.json';
 const NOME_PC = require('os').hostname();
@@ -593,6 +594,54 @@ async function enviarTemporario(canal, payload, ms) {
   if (msg) agendarAutoApagar(msg, ms);
   return msg;
 }
+// ===== v82: aviso de erro em portugues claro (ordem do Pedro) =====
+// Quando algo impede o Golem de funcionar, ele diz o que falta, em vez de
+// ficar mudo: "nao estou funcionando porque falta isso, isso e isso".
+// Vai pro canal privado #golem-controle + tela no PC do bot + erros.log.
+// Sem spam: mesmo aviso no maximo 1x a cada 10min. Nunca mostra chave.
+const avisosErroUltimo = new Map();
+function montarAvisoErro(titulo, faltas) {
+  const lista = (faltas || []).filter(Boolean).map((f) => '• ' + f).join('\n');
+  return '⚠️ **Golem com problema no PC ' + NOME_PC + ' (v' + VERSAO_ATUAL + ')**\n' +
+    titulo + (lista ? '\n**O que falta / o que conferir:**\n' + lista : '');
+}
+function mostrarTelaErro(texto) {
+  if (process.platform !== 'win32') return;
+  try {
+    const limpo = String(texto).replace(/[*•]/g, '').replace(/'/g, "''").slice(0, 900);
+    const ps = "Add-Type -AssemblyName System.Windows.Forms; " +
+      "[System.Windows.Forms.MessageBox]::Show('" + limpo + "', 'Golem - problema', 'OK', 'Warning') | Out-Null";
+    const p = spawn('powershell', ['-NoProfile', '-Command', ps], { detached: true, stdio: 'ignore', windowsHide: false });
+    p.unref();
+  } catch (e) {}
+}
+function avisoErroSistema(chave, titulo, faltas) {
+  const agora = Date.now();
+  if (agora - (avisosErroUltimo.get(chave) || 0) < 10 * 60 * 1000) return false;
+  avisosErroUltimo.set(chave, agora);
+  const texto = montarAvisoErro(titulo, faltas);
+  consoleErrorOriginal('[AVISO-ERRO] ' + texto.replace(/\n/g, ' | '));
+  registrarErro(['[AVISO-ERRO] ' + texto.replace(/\n/g, ' | ')]);
+  mostrarTelaErro(texto);
+  if (canalControle) enviarTemporario(canalControle, texto, 2 * 60 * 60 * 1000) // visivel 2h no Discord, sem spam.catch(() => {});
+  return true;
+}
+// Erro repetido (mesma etiqueta 5x em 10min) vira aviso claro tambem.
+const errosRepetidos = new Map();
+function contarErroRepetido(texto) {
+  const m = String(texto || '').match(/^\[([A-Z][A-Z0-9 _-]{1,30})\]/);
+  if (!m || m[1] === 'AVISO-ERRO') return;
+  const agora = Date.now();
+  const lista = (errosRepetidos.get(m[1]) || []).filter((t) => agora - t < 10 * 60 * 1000);
+  lista.push(agora);
+  errosRepetidos.set(m[1], lista);
+  if (lista.length === 5) {
+    avisoErroSistema('erro-repetido-' + m[1],
+      'Um erro esta se repetindo (' + m[1] + ', 5 vezes em 10 minutos) e pode estar me impedindo de funcionar direito.',
+      ['Olhar o arquivo erros.log na pasta do bot para ver o erro exato',
+       'Se for de musica, conferir se ffmpeg e yt-dlp estao instalados e atualizados']);
+  }
+}
 async function limparAvisosTemporarios(canal) {
   if (!canal || !canal.messages) return 0;
   let n = 0;
@@ -782,8 +831,8 @@ function playNext(guildId) {
   ytdlp.stdout.pipe(ffmpeg.stdin);
   ytdlp.stderr.on('data', (d) => console.error('[YTDLP] ' + d.toString().trim()));
   ffmpeg.stderr.on('data', (d) => console.error('[FFMPEG] ' + d.toString().trim()));
-  ytdlp.on('error', (err) => console.error('[ERRO YTDLP]', err.message));
-  ffmpeg.on('error', (err) => console.error('[ERRO FFMPEG]', err.message));
+  ytdlp.on('error', (err) => { console.error('[ERRO YTDLP]', err.message); avisoErroSistema('falta-ytdlp', 'Nao consigo tocar musica porque falta uma ferramenta neste PC.', ['Instalar o yt-dlp neste PC (o instalador do Golem faz isso)', 'Depois reiniciar o Golem']); });
+  ffmpeg.on('error', (err) => { console.error('[ERRO FFMPEG]', err.message); avisoErroSistema('falta-ffmpeg', 'Nao consigo tocar musica porque falta uma ferramenta neste PC.', ['Instalar o ffmpeg neste PC (o instalador do Golem faz isso)', 'Depois reiniciar o Golem']); });
   ffmpeg.stdin.on('error', () => {});
   ytdlp.stdout.on('error', () => {});
 
@@ -6451,6 +6500,10 @@ async function iniciarRevezamento() {
     try { iniciarConvites(); } catch (e) {}
     return;
   }
+  const faltasChave = [];
+  if (!GEMINI_API_KEY) faltasChave.push('Chave do Gemini (sem ela, parte da conversa inteligente nao funciona)');
+  if (!GROQ_API_KEY) faltasChave.push('Chave do Groq (sem ela, parte da conversa inteligente nao funciona)');
+  if (faltasChave.length) avisoErroSistema('falta-chave', 'Estou funcionando, mas incompleto: falta chave de inteligencia neste PC.', faltasChave.concat(['Colocar a chave no arquivo de configuracao do bot neste PC (nunca mandar a chave no chat)']));
   const ultimo = await ultimoHeartbeat();
   const sinal = await sinalVersaoOutroPC();
   const gate = decidirGateVersao(sinal, Date.now());
@@ -6460,6 +6513,7 @@ async function iniciarRevezamento() {
     atualizacaoPendente = Math.max(atualizacaoPendente, sinal.versao);
     definirPresenca();
     console.log('[REVEZAMENTO] PC ' + sinal.pc + ' ta na v' + sinal.versao + ' e eu na v' + VERSAO_ATUAL + ': desatualizado NAO vira principal. Reserva + atualizacao obrigatoria.');
+    avisoErroSistema('desatualizado', 'Estou de reserva e nao assumo o comando porque estou desatualizado (eu v' + VERSAO_ATUAL + ', outro PC v' + sinal.versao + ').', ['Esperar a atualizacao automatica baixar a versao nova e reiniciar sozinho', 'Se nao atualizar, conferir a internet deste PC']);
     verificarAtualizacao(true);
   } else if (ultimo && ultimo.hb.pc !== NOME_PC && (agora - ultimo.hb.ts) < 60000) {
     instanciaAtiva = false;
@@ -6514,6 +6568,7 @@ async function iniciarRevezamento() {
       // pedido se perdeu): re-pede a cada 90s ate assumir.
       if (pediuComandoAoLigar && Date.now() - ultimoPedidoComandoEm > 90000) {
         await pedirComandoAoLigar();
+        avisoErroSistema('reserva-esperando', 'Estou ligado mas de reserva: pedi o comando e o PC principal ainda nao cedeu, entao nao respondo comando nem toco musica por este PC.', ['Conferir se o outro PC esta ligado com o Golem aberto e atualizado', 'Conferir se o relogio dos dois PCs esta certo (horario atrasado travava a passagem)', 'Se o outro PC nao vai usar, fechar o Golem la que eu assumo sozinho']);
       }
       const u = await ultimoHeartbeat();
       const s3 = await sinalVersaoOutroPC();

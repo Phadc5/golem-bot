@@ -1,7 +1,7 @@
 {
-  "versao": 81,
+  "versao": 82,
   "arquivo": "index.js",
   "url": "https://raw.githubusercontent.com/Phadc5/golem-bot/main/index.js",
-  "notas": "v81: revezamento usa o horario do servidor Discord (relogio do PC atrasado nao trava mais a passagem) e a reserva re-pede o comando a cada 90s ate assumir.",
-  "novidades": "### ✨ O que chegou na v81\n\n- 🕐 **Relógio do PC não trava mais o revezamento**: a passagem de comando agora usa o horário do servidor do Discord, então mesmo com o relógio do computador atrasado o pedido de assumir é aceito.\n- 🔁 **Reserva insiste até assumir**: quem ligou e ficou de reserva re-pede o comando a cada 90 segundos até assumir, sem precisar religar."
+  "notas": "v82: aviso de erro em portugues claro no #golem-controle do Discord (visivel para Pedro e dono, some em 2h, mesmo aviso no maximo 1x a cada 10min, sem chave) e na tela do PC, cobrindo reserva esperando/principal nao cedeu, desatualizado, falta de chave Gemini/Groq, falta de ffmpeg/yt-dlp e erro repetido 5x/10min. Inclui a v81: revezamento pelo horario do servidor Discord e reserva re-pede o comando a cada 90s.",
+  "novidades": "### ✨ O que chegou na v82\n\n- 🚨 **Aviso de erro no Discord**: se algo der errado, o Golem avisa em português claro no canal **#golem-controle** (visível para o Pedrão_PH e para o dono) e também na tela do PC. O aviso some sozinho em 2 horas, o mesmo aviso aparece no máximo 1 vez a cada 10 minutos e nunca leva chave nenhuma.\n- 🔎 **O aviso cobre**: reserva esperando e o principal não cedeu, bot desatualizado, falta de chave do Gemini/Groq, falta de ffmpeg/yt-dlp e erro repetido (5 vezes em 10 minutos).\n\n### ✨ E continua valendo, da v81\n\n- 🕐 **Relógio do PC não trava mais o revezamento**: a passagem de comando agora usa o horário do servidor do Discord, então mesmo com o relógio do computador atrasado o pedido de assumir é aceito.\n- 🔁 **Reserva insiste até assumir**: quem ligou e ficou de reserva re-pede o comando a cada 90 segundos até assumir, sem precisar religar."
 }

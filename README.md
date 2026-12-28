@@ -50,11 +50,16 @@
 ---
 
 <!-- AUTO:NOVIDADES:INICIO -->
-## 🆕 Novidades da versão atual — v81
+## 🆕 Novidades da versão atual — v82
 
 > 🤖 Quem atualizou esta página foi o próprio Golem: quando uma versão nova sai, ele mesmo traz a novidade para cá. Um robô lê o `versao.json` deste repositório de hora em hora (e na hora em que sai versão nova) e reescreve esta seção. A versão de hoje é a do selo no topo.
 
-### ✨ O que chegou na v81
+### ✨ O que chegou na v82
+
+- 🚨 **Aviso de erro no Discord**: se algo der errado, o Golem avisa em português claro no canal **#golem-controle** (visível para o Pedrão_PH e para o dono) e também na tela do PC. O aviso some sozinho em 2 horas, o mesmo aviso aparece no máximo 1 vez a cada 10 minutos e nunca leva chave nenhuma.
+- 🔎 **O aviso cobre**: reserva esperando e o principal não cedeu, bot desatualizado, falta de chave do Gemini/Groq, falta de ffmpeg/yt-dlp e erro repetido (5 vezes em 10 minutos).
+
+### ✨ E continua valendo, da v81
 
 - 🕐 **Relógio do PC não trava mais o revezamento**: a passagem de comando agora usa o horário do servidor do Discord, então mesmo com o relógio do computador atrasado o pedido de assumir é aceito.
 - 🔁 **Reserva insiste até assumir**: quem ligou e ficou de reserva re-pede o comando a cada 90 segundos até assumir, sem precisar religar.
