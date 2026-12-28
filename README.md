@@ -52,6 +52,8 @@
 <!-- AUTO:NOVIDADES:INICIO -->
 ## 🆕 Novidades da versão atual — v88
 
+> 🤖 Quem atualizou esta página foi o próprio Golem: quando uma versão nova sai, ele mesmo traz a novidade para cá. Um robô lê o `versao.json` deste repositório de hora em hora (e na hora em que sai versão nova) e reescreve esta seção. A versão de hoje é a do selo no topo.
+
 ### ✨ O que chegou na v88
 
 - 🎧 **DJ de verdade**: lê a **energia do canal** (animado sobe o ritmo, esfriou troca o estilo) e o **registro completo da pessoa** — todas as músicas que ela já pediu, guardado para sempre e sincronizado entre os PCs. "Toca uma que eu vou gostar", "algo do meu estilo", "escolhe pra mim", "manda uma boa aí", "o que combina comigo?" — ele escolhe no estilo dela, variando sem repetir sempre as mesmas.
