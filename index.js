@@ -1,6 +1,6 @@
 const fs = require('fs');
 const path = require('path');
-const { spawn } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 const crypto = require('crypto');
 
 // Registro de erros em arquivo: antes nao havia log nenhum, entao erro que
@@ -19,6 +19,7 @@ function registrarErro(args) {
       .slice(0, 4000);
     fs.appendFileSync(errosLogPath, '[' + new Date().toISOString() + '] ' + texto + '\n');
     if (typeof contarErroRepetido === 'function') contarErroRepetido(texto);
+    if (typeof autocorrecaoObservar === 'function') autocorrecaoObservar(texto); // v107
   } catch (_) {}
 }
 const consoleErrorOriginal = console.error.bind(console);
@@ -105,7 +106,7 @@ const SO_NUVEM = MODO === 'nuvem';
 const SO_PC = MODO === 'pc';
 
 // ===== v67: versao, atualizacao com aviso e revezamento entre PCs =====
-const VERSAO_ATUAL = 88;
+const VERSAO_ATUAL = 117;
 // TROCAR se o repositorio mudar: manifesto publico {versao, url, notas, sha256?}
 // v83: sha256 opcional no manifesto; se vier, o codigo baixado e conferido.
 const URL_ATUALIZACAO = process.env.GOLEM_URL_ATUALIZACAO || 'https://raw.githubusercontent.com/Phadc5/golem-bot/main/versao.json';
@@ -271,9 +272,45 @@ function decidirAvisoAtualizacao(registro, versaoNova) {
   return Number((registro || {}).atualizacaoVersao) !== Number(versaoNova);
 }
 
+// v90 velocidade: cache de busca/resolucao (pedir a mesma musica de novo
+// nao espera o yt-dlp de novo) + registro de tempos reais em tempos.log.
+const cacheBusca = new Map(); // chave -> { ts, tracks }
+const CACHE_BUSCA_MS = 30 * 60 * 1000;
+function temposLog(linha) {
+  try {
+    const arq = path.join(__dirname, 'tempos.log');
+    try {
+      if (fs.existsSync(arq) && fs.statSync(arq).size > 512 * 1024) {
+        fs.renameSync(arq, path.join(__dirname, 'tempos-velho.log'));
+      }
+    } catch (_) {}
+    fs.appendFileSync(arq, '[' + new Date().toISOString() + '] ' +
+      String(linha).replace(/\s+/g, ' ').slice(0, 300) + '\n');
+  } catch (_) {}
+}
+// v112 velocidade: yt-dlp novo resolve o desafio JS (n-sig) com runtime
+// externo; sem ele a extracao levava 8-13s no PC do senhor (tempos.log:
+// busca 8,5-10,6s, preload 8-13s). O bot ja roda em Node: empresta o
+// runtime dele pro yt-dlp. Versao velha nao conhece a opcao: detecta 1x.
+let argsYtDlpRapidoCache = null;
+function argsYtDlpRapido() {
+  if (argsYtDlpRapidoCache) return argsYtDlpRapidoCache;
+  let extras = [];
+  try {
+    const v = spawnSync('yt-dlp', ['--version'], { encoding: 'utf8', timeout: 8000, windowsHide: true });
+    const versao = String((v && v.stdout) || '').trim();
+    temposLog('yt-dlp versao ' + (versao || 'desconhecida'));
+    const m = versao.match(/^(\d{4})\.(\d{2})/);
+    if (m && (Number(m[1]) > 2025 || (Number(m[1]) === 2025 && Number(m[2]) >= 9))) {
+      extras = ['--js-runtimes', 'node:' + process.execPath, '--force-ipv4']; // v117: IPv6 morto custa segundos por chamada
+    }
+  } catch (_) {}
+  argsYtDlpRapidoCache = extras;
+  return extras;
+}
 function runYtDlpJson(args, timeoutMs) {
   return new Promise((resolve, reject) => {
-    const proc = spawn('yt-dlp', args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    const proc = spawn('yt-dlp', [...argsYtDlpRapido(), ...args], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
     let out = '';
     let err = '';
     const timer = setTimeout(() => {
@@ -318,6 +355,7 @@ async function interpretWithGemini(query) {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_API_KEY },
           body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] }),
+          signal: AbortSignal.timeout(10000),
         }
       );
       if (!resp.ok) {
@@ -340,7 +378,59 @@ async function interpretWithGemini(query) {
 // Transforma o pedido (link, playlist ou nome) numa lista de faixas { title, url }
 // Playlist INTEIRA: link watch?v=...&list=..., music.youtube, youtu.be?list=
 // e playlist do Spotify entram todas (ate MAX_PLAYLIST), sem repetir.
-async function resolveTracks(query) {
+// [v112-busca-rapida-inicio]
+// v112: le a pagina de resultados do YouTube e extrai os primeiros
+// videos (id/titulo/duracao) sem extracao completa do yt-dlp.
+function parseResultadosBuscaYouTube(html, limite) {
+  const texto = String(html || '');
+  const saida = [];
+  const vistos = new Set();
+  const partes = texto.split('"videoRenderer":{');
+  for (let i = 1; i < partes.length && saida.length < (limite || 5); i++) {
+    const trecho = partes[i].slice(0, 4000);
+    const id = (trecho.match(/"videoId":"([\w-]{11})"/) || [])[1];
+    if (!id || vistos.has(id)) continue;
+    const tituloBruto = (trecho.match(/"title":\{"runs":\[\{"text":"((?:[^"\\]|\\.)*)"/) || [])[1];
+    if (!tituloBruto) continue;
+    let titulo = tituloBruto;
+    try { titulo = JSON.parse('"' + tituloBruto + '"'); } catch (_) {}
+    const durTxt = (trecho.match(/"lengthText":\{[\s\S]{0,300}?"simpleText":"([\d:]+)"/) || [])[1] || '';
+    let duration = null;
+    if (durTxt) {
+      duration = durTxt.split(':').reduce((acc, x) => acc * 60 + (Number(x) || 0), 0) || null;
+    }
+    vistos.add(id);
+    saida.push({ title: titulo, url: 'https://www.youtube.com/watch?v=' + id,
+      duration, thumbnail: 'https://i.ytimg.com/vi/' + id + '/hqdefault.jpg' });
+  }
+  return saida;
+}
+async function buscarRapidaYouTube(search) {
+  const t0 = Date.now();
+  try {
+    const resp = await fetch('https://www.youtube.com/results?search_query=' +
+      encodeURIComponent(search) + '&hl=pt-BR&gl=BR', {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36',
+        'Accept-Language': 'pt-BR,pt;q=0.9',
+      },
+      signal: AbortSignal.timeout(3500),
+    });
+    if (!resp.ok) return null;
+    const html = await resp.text();
+    const achados = parseResultadosBuscaYouTube(html, 5);
+    if (!achados.length) return null;
+    // Prefere faixa normal (<=20min) entre as primeiras; compilacao
+    // longa so se for a unica opcao (pedido de modao/1 hora continua).
+    const escolhida = achados.find((t) => !t.duration || t.duration <= 1200) || achados[0];
+    temposLog('busca-rapida "' + String(search).slice(0, 60) + '" ' + (Date.now() - t0) + 'ms');
+    return escolhida;
+  } catch (_) {
+    return null; // bloqueou/demorou: quem chama cai pro yt-dlp
+  }
+}
+// [v112-busca-rapida-fim]
+async function resolveTracksSemCache(query, opcoes) {
   const texto = String(query || '').trim();
   const linkNaFrase = texto.match(/https?:\/\/\S+/i);
   let q = linkNaFrase ? linkNaFrase[0].replace(/[)>.,]+$/, '') : texto;
@@ -425,34 +515,66 @@ async function resolveTracks(query) {
     }];
   }
 
-  // Pedido em texto: a IA interpreta, depois busca cada musica no YouTube
-  const interpreted = await interpretWithGemini(q);
-  const searches = interpreted && interpreted.length ? interpreted : [q];
-  if (interpreted) console.log('[GEMINI] Entendeu "' + q + '" como: ' + searches.join(' | '));
-
-  const tracks = [];
-  for (const search of searches) {
+  // Pedido em texto: a IA interpreta, depois busca cada musica no YouTube.
+  // v89: pedido por voz vem com semIA — a IA "interpretando" um nome ja
+  // claro era uma das causas de tocar musica aleatoria que ninguem pediu.
+  const buscarUm = async (search) => {
+    // v112: pagina de resultados primeiro (~1s); yt-dlp so de reserva.
+    // A busca pelo yt-dlp levava 8,5-10,6s (tempos.log 05:40-05:53Z) e
+    // era o maior tempo percebido ao pedir musica nova.
+    const rapida = await buscarRapidaYouTube(search).catch(() => null);
+    if (rapida) return rapida;
     try {
       const data = await runYtDlpJson([
-        '--no-playlist',
-        '--dump-single-json',
-        '--no-warnings',
+        '--no-playlist', '--dump-single-json', '--no-warnings',
+        '--socket-timeout', '10', '--retries', '2',
         'ytsearch1:' + search,
-      ]);
+      ], 30000);
       const entry = data.entries && data.entries.length ? data.entries[0] : data;
       if (entry && (entry.webpage_url || entry.id)) {
-        tracks.push({
+        return {
           title: entry.title || search,
           url: entry.webpage_url || 'https://www.youtube.com/watch?v=' + entry.id,
           duration: Number(entry.duration) || null,
           thumbnail: entry.thumbnail || thumbYouTube(entry.webpage_url || ''),
-        });
+        };
       }
     } catch (err) {
       console.error('[BUSCA] Falhou para "' + search + '":', err.message);
     }
+    return null;
+  };
+  // v90: busca direta e IA correm JUNTAS. Nome claro (resultado combina
+  // com o pedido) toca sem esperar a IA; pedido vago usa a IA.
+  const promessaIA = (opcoes && opcoes.semIA) ? Promise.resolve(null)
+    : interpretWithGemini(q).catch(() => null);
+  const direta = await buscarUm(q);
+  if (direta && (typeof similaridadePedido !== 'function' ||
+      similaridadePedido(q, direta.title) >= 0.5)) {
+    return [direta];
   }
+  const interpreted = await promessaIA;
+  const searches = interpreted && interpreted.length ? interpreted : [q];
+  if (interpreted) console.log('[GEMINI] Entendeu "' + q + '" como: ' + searches.join(' | '));
+  if (!interpreted && direta) return [direta];
+  const achadas = await Promise.all(searches.map(buscarUm)); // paralelo
+  const tracks = achadas.filter(Boolean);
+  if (!tracks.length && direta) tracks.push(direta);
   if (!tracks.length) throw new Error('Nao achei nada para esse pedido.');
+  return tracks;
+}
+async function resolveTracks(query, opcoes) {
+  const chave = normalizarFala(query) + '|' + ((opcoes && opcoes.semIA) ? 'semIA' : 'ia');
+  const hit = cacheBusca.get(chave);
+  if (hit && Date.now() - hit.ts < CACHE_BUSCA_MS) {
+    temposLog('busca CACHE "' + String(query).slice(0, 60) + '" 0ms');
+    return hit.tracks.map((t) => ({ ...t }));
+  }
+  const t0 = Date.now();
+  const tracks = await resolveTracksSemCache(query, opcoes);
+  temposLog('busca "' + String(query).slice(0, 60) + '" ' + (Date.now() - t0) + 'ms');
+  if (cacheBusca.size > 300) cacheBusca.delete(cacheBusca.keys().next().value);
+  cacheBusca.set(chave, { ts: Date.now(), tracks: tracks.map((t) => ({ ...t })) });
   return tracks;
 }
 
@@ -1051,13 +1173,64 @@ function limparPedidoVoz(pedido) {
     .replace(/\s+/g, ' ').trim()
     .replace(/\ba ?cdc\b/g, 'AC/DC').replace(/\bac ?dc\b/g, 'AC/DC').replace(/\bcdc\b/g, 'AC/DC');
 }
-function parseComandoVoz(texto) {
-  const t = normalizarFala(texto);
-  const m = t.match(/\b(golem|golan|golin|gollen|go lem|goli|gole|golens)\b\s*(.*)$/);
+// v90 (regra do senhor): SO executa com a palavra de chamada "Golem"
+// (ou ouvido parecido) ATIVANDO o comando. Sem "Golem", ignora tudo —
+// "proxima" solto na conversa NAO pula. E mencao no meio de frase longa
+// (conversa, letra da musica, alguem falando DO Golem) tambem nao ativa:
+// a chamada tem que vir no comeco (no maximo 3 palavrinhas antes, tipo
+// "ei golem...") e o comando logo depois dela.
+// v99 (log ao vivo): o reconhecedor cola palavras e troca sons —
+// "GOLING, TORCAPANDO!", "GOLEM, Botapanda!", "golem, tocar, pao, da"
+// nao viravam comando. Corrige o ouvido torto ANTES de interpretar,
+// sem inventar pedido: so descola verbo conhecido e conserta o que
+// ja foi ouvido de verdade no canal.
+function corrigirTranscricaoVoz(texto) {
+  let t = normalizarFala(texto);
+  t = t.replace(/\b(torca|toca|bota|coloca|poe|manda)(pando|panda)\b/g, 'toca panda')
+    .replace(/\bpao da\b/g, 'panda').replace(/\bpan da\b/g, 'panda')
+    .replace(/\bpando\b/g, 'panda').replace(/\balpanda\b/g, 'a panda');
+  // verbo colado no pedido: "botapanda" -> "bota panda" (sem quebrar
+  // "tocando/botando/colocando", que sao conversa)
+  t = t.replace(/\b(toca|bota|coloca|manda)([a-z]{4,})\b/g, (todo, verbo, resto) =>
+    /^(ndo|ndo ai|r|ra|ram)$/.test(resto) ? todo : verbo + ' ' + resto);
+  return t.replace(/\s+/g, ' ').trim();
+}
+const CHAMADA_VOZ_RE = /\b(golem|golan|golin|gollen|go lem|golens|gomal|golemn|golim|gorling|gorlin|goling|golling|gulem|gola|golen|golenn|gollum)\b\s*(.*)$/; // v108: 'Gola, hein, toca...' do dono nao casava
+function temPalavraChamada(texto) {
+  const t = corrigirTranscricaoVoz(texto);
+  const m = t.match(CHAMADA_VOZ_RE);
   if (!m) return null;
+  const antes = t.slice(0, m.index).trim();
+  // v99: antes da chamada so enchimento de quem esta chamando ("ei
+  // golem", "bora golem"). "tenta falar golem, toca..." (instruindo
+  // outra pessoa, ouvido ao vivo) NAO e comando pra ele.
+  const enchimento = new Set(['ei','o','a','ai','ae','opa','salve','mano','cara','velho','senhor','entao','olha','escuta','bora','vai','anda','fala','por','favor']);
+  if (antes && antes.split(' ').some((w) => !enchimento.has(w))) return null;
+  const resto = (m[2] || '').trim();
+  if (!resto) return null;
+  if (resto.split(' ').length > 20) return null; // narracao longa nao e comando
+  return { resto };
+}
+// v99: a fala do dono vem picotada pelas pausas ("Golem" num pedaco,
+// "tocar, Loki" no outro — ouvido ao vivo e ignorado). Quem chamou
+// "Golem" ha poucos segundos continua falando COM ele: o pedaco
+// seguinte curto da MESMA pessoa e o comando. Sem chamada nenhuma,
+// continua ignorando tudo ("proxima" solto nao pula).
+function ehSoChamadaVoz(texto) {
+  const t = corrigirTranscricaoVoz(texto);
+  const m = t.match(CHAMADA_VOZ_RE);
+  if (!m) return false;
+  const antes = t.slice(0, m.index).trim();
+  if (antes && antes.split(' ').length > 3) return false;
+  return !(m[2] || '').trim();
+}
+function parseComandoVoz(texto) {
+  const chamada = temPalavraChamada(texto);
+  if (!chamada) return null;
+  const m = [null, 'golem', chamada.resto];
   // Tira enchimento do comeco/meio que nao muda o comando.
   let resto = (' ' + m[2].trim() + ' ')
-    .replace(/\b(por favor|faz um favor|me faz um favor|ei|o|a|ai|mano|cara|velho|senhor|entao|tipo assim|olha so|escuta|presta atencao)\b/g, ' ')
+    .replace(/\b(por favor|faz um favor|me faz um favor|ei|o|a|ai|hein|hem|mano|cara|velho|senhor|entao|tipo assim|olha so|escuta|presta atencao)\b/g, ' ')
     .replace(/\s+/g, ' ').trim();
   if (!resto) return null;
   const tem = (re) => re.test(resto);
@@ -1300,6 +1473,14 @@ function parseComandoVoz(texto) {
       tem(/\b(minhas? )?(preferidas|favoritas)\b/))
     return { acao: 'tocarPreferidas' };
   // 3) Lista permanente de quem falou
+  if (tem(/\b(tira|tirar|remove|remover|apaga|apagar|exclui|excluir)\b/) &&
+      tem(/\b(minha lista|minha playlist)\b/) && tem(/\b(essa|isso|esta)\b/))
+    return { acao: 'tirarDaLista' };
+  if ((tem(/\b(guarda|guardar|guardo|salva|salvar|salvo|favorita|favoritar|adiciona|adicionar|adiciono|coloca|colocar|poe|por|bota|botar|quero|manda|joga|jogar)\b/) &&
+      tem(/\b(essa|isso|esta|essa musica|na minha lista|na lista|minha lista|minha playlist|nas preferidas|nas favoritas|pra minha lista|para minha lista)\b/) &&
+      !tem(/\b(fila|parecida)\b/)) ||
+      tem(/\b(essa|isso) (vai|e) (pra|para) (a )?minha (lista|playlist)\b/))
+    return { acao: 'guardarEssa' };
   if (tem(new RegExp('\\b' + VERBOS_TOCAR_VOZ + '\\b')) &&
       tem(/\b(minha|a minha) (lista|playlist)\b/))
     return { acao: 'tocarMinhaLista' };
@@ -1307,10 +1488,6 @@ function parseComandoVoz(texto) {
       tem(/\b(minha|a minha) (lista|playlist)\b/) &&
       !tem(new RegExp('\\b' + VERBOS_TOCAR_VOZ + '\\b')))
     return { acao: 'verMinhaLista' };
-  if (tem(/\b(guarda|guardar|salva|salvar|favorita|favoritar|adiciona|adicionar|coloca|colocar|poe|por|bota|botar)\b/) &&
-      tem(/\b(essa|isso|esta|essa musica|na minha lista|na lista|nas preferidas|nas favoritas)\b/) &&
-      !tem(/\b(fila|parecida)\b/))
-    return { acao: 'guardarEssa' };
   if (tem(/\bsalva(r)? (a )?fila\b/) || tem(/\bguarda(r)? (a )?fila\b/))
     return { acao: 'salvarFila' };
   // 4) O que esta tocando / letra / historico / ranking / fila
@@ -1323,7 +1500,7 @@ function parseComandoVoz(texto) {
     return { acao: 'letra' };
   if (tem(/\b(historico|ultimas tocadas|que tocou|tocou antes|tocadas)\b/))
     return { acao: 'historico' };
-  if (tem(/\b(ranking|quem (mais )?pediu|quem ta ganhando|placar)\b/))
+  if (tem(/\b(ranking|quem (mais )?pediu|quem ta ganhando|placar)\b/) && !tem(/\b(ranking do servidor|quem pediu (essa|isso|esta))\b/))
     return { acao: 'ranking' };
   if (tem(/\b(fila|queue)\b/) && tem(/\b(mostra|manda|ver|ve|quais|o que tem|como ta|como esta)\b/))
     return { acao: 'fila' };
@@ -1374,35 +1551,101 @@ function parseComandoVoz(texto) {
   if (tem(/\b(desmuta|desmutar|volta o som|solta o som|tira o mudo)\b/)) return { acao: 'mutar', mutado: false };
   if (tem(/\b(muta|mutar|silencia|sem som|tira o som)\b/)) return { acao: 'mutar', mutado: true };
   if (tem(/\b(volume|som)\b/) && tem(/\b(maximo|no talo|no maximo|tudo)\b/)) return { acao: 'volume', valor: 400 };
-  if (tem(/\b(aumenta|aumentar|sobe|subir|mais alto|mais volume|volume mais|fala mais alto)\b/) &&
-      tem(/\b(volume|som|musica|alto|mais|aumenta|sobe)\b/))
+  // v113 (senhor ao vivo: "aumenta a musica" nao aumentava): qualquer
+  // jeito de falar vale, sem exigir a palavra volume junto.
+  if (tem(/\b(aumenta|aumentar|sobe|subir|mais alto|mais volume|volume mais|fala mais alto|volume pra cima|volume para cima|som mais alto)\b/) ||
+      resto === 'aumenta' || resto === 'sobe' || resto === 'mais alto')
     return { acao: 'volumePasso', direcao: 1 };
-  if (tem(/\b(diminui|diminuir|abaixa|abaixar|mais baixo|menos volume|volume menos|fala mais baixo)\b/) &&
-      tem(/\b(volume|som|musica|baixo|menos|abaixa|diminui)\b/))
+  if (tem(/\b(diminui|diminuir|abaixa|abaixar|mais baixo|menos volume|volume menos|fala mais baixo|volume pra baixo|volume para baixo|som mais baixo)\b/) ||
+      resto === 'abaixa' || resto === 'diminui' || resto === 'mais baixo')
     return { acao: 'volumePasso', direcao: -1 };
   // 7) Avancar/voltar segundos, anterior, proxima, pausa, continua, parar
   const seg = resto.match(/\b(avanca|avancar|adianta|adiantar|pula|pular) (\d{1,3}) (segundos|segundo|seg|s)\b/);
   if (seg) return { acao: 'avancar', segundos: Number(seg[2]) };
   const segV = resto.match(/\b(volta|voltar|retrocede|retroceder) (\d{1,3}) (segundos|segundo|seg|s)\b/);
   if (segV) return { acao: 'avancar', segundos: -Number(segV[2]) };
-  if (tem(/\b(anterior|musica anterior|volta a musica|volta pra anterior|toca a anterior|de volta)\b/) &&
+  // v109 (senhor ao vivo): "Golem, volta" e voltar pra musica anterior,
+  // nao despausar. "volta 10 segundos" ja caiu no seek acima e
+  // "volta a tocar" continua sendo continua, logo abaixo.
+  if ((tem(/\b(anterior|musica anterior|volta a musica|volta pra anterior|toca a anterior|de volta)\b/) ||
+      resto === 'volta' || resto === 'voltar' || resto === 'volta ai' || resto === 'volta essa') &&
       !tem(/\bvolume\b/))
     return { acao: 'anterior' };
   if (tem(/\b(proxima|proximo|pula|pular|skip|passa|passar|troca|trocar|outra musica|outra)\b/) &&
+      !tem(/\bnumero\b/) &&
       !tem(new RegExp('\\b' + VERBOS_TOCAR_VOZ + ' (?!outra\\b)')))
     return { acao: 'proxima' };
   if (tem(/\b(vota|votar|votacao) (pra|para) pular\b/)) return { acao: 'votarPular' };
   if (tem(/\b(pausa|pausar|pause|segura|segurar|espera|esperar|congela)\b/))
     return { acao: 'pausa' };
-  if (tem(/\b(continua|continuar|despausa|despausar|resume|volta a tocar|toca de novo onde parou)\b/) || resto === 'volta')
+  if (tem(/\b(continua|continuar|despausa|despausar|resume|volta (a )?tocar|toca de novo onde parou)\b/))
     return { acao: 'continua' };
   if (tem(/\b(para|parar|pare|stop|desliga|desligar|encerra|encerrar|sai|sair|fecha|fechar)\b/) &&
+      !tem(/\b(depois (dessa|desta|da atual)|so (mais )?essa e (para|acaba))\b/) &&
       tem(/\b(musica|tudo|ai|isso|som|de tocar|o som)?\b/))
     return { acao: 'parar' };
   // 8) Preferencia pra uma musica nomeada: "da preferencia pra numb"
   const pref = resto.match(/\b(?:da|dar|passa|passar|joga|jogar) (?:a )?preferencia (?:pra|para|pro) (.+)$/);
   if (pref && limparPedidoVoz(pref[1]).length >= 2)
     return { acao: 'preferenciaMusica', pedido: limparPedidoVoz(pref[1]) };
+  // 8b) Cobertura total (ordem do senhor): toda funcao do bot por voz,
+  //     do jeito que a pessoa falar, mais assistente do dia a dia.
+  const NUM_VOZ = { um: 1, uma: 1, dois: 2, duas: 2, tres: 3, quatro: 4,
+    cinco: 5, seis: 6, sete: 7, oito: 8, nove: 9, dez: 10 };
+  const numeroVoz = (txt) => {
+    const m = String(txt || '').match(/\b(\d{1,2}|um|uma|dois|duas|tres|quatro|cinco|seis|sete|oito|nove|dez)\b/);
+    return m ? (NUM_VOZ[m[1]] || Number(m[1])) : null;
+  };
+  if (tem(/\b(promocao|promocoes|oferta|ofertas|jogo gratis|jogos gratis|desconto|descontos)\b/))
+    return { acao: 'promocoesVoz' };
+  if (tem(/\b(regras|regra do servidor|regras do servidor)\b/))
+    return { acao: 'regrasVoz' };
+  if (tem(/\b(ranking do servidor|ranking de xp|quem tem mais xp|top do servidor)\b/))
+    return { acao: 'rankingServidor' };
+  if (tem(/\b(meu nivel|meu xp|quantos pontos eu tenho|meus pontos)\b/))
+    return { acao: 'meuNivel' };
+  if (tem(/\b(quem (esta|ta) online|quem ta ai no servidor|quantos (estao|tao) online)\b/))
+    return { acao: 'quemOnline' };
+  if (tem(/\b(meus convites|quantos convites|convites)\b/))
+    return { acao: 'convitesVoz' };
+  if (tem(/\b(limpa|limpar|apaga|apagar|zera|zerar|esvazia|esvaziar)\b/) && tem(/\b(fila)\b/))
+    return { acao: 'limparFila' };
+  if (tem(/\bmodo live\b/))
+    return { acao: 'modoLiveVoz', ligado: !/\b(desliga|desligar|para|parar|tira|tirar|off)\b/.test(resto) };
+  if (tem(/\b(para|parar|desliga|desligar) depois (dessa|desta|da atual)\b/) ||
+      tem(/\b(so|somente) (mais )?essa e (para|acaba)\b/) ||
+      tem(/\bdepois dessa (para|acaba|chega)\b/))
+    return { acao: 'pararDepois' };
+  const tirarNum = resto.match(/\b(?:tira|tirar|remove|remover|apaga|apagar|exclui) (?:a )?(?:musica )?(?:numero )?(\d{1,2}|um|uma|dois|duas|tres|quatro|cinco|seis|sete|oito|nove|dez)\b/);
+  if (tirarNum) return { acao: 'tirarNumero', numero: numeroVoz(tirarNum[1]) };
+  const tocarNum = resto.match(/\b(?:toca|tocar|coloca|pula|pular|vai|ir) (?:pra|para|pro)? ?(?:a )?(?:musica )?(?:numero )?(\d{1,2}|um|uma|dois|duas|tres|quatro|cinco|seis|sete|oito|nove|dez)(?: da fila)?\b/);
+  if (tocarNum && tem(/\b(numero|fila)\b/))
+    return { acao: 'tocarNumero', numero: numeroVoz(tocarNum[1]) };
+  if (tem(/\b(que horas sao|que horas e|quantas horas|me diz a hora|hora certa)\b/))
+    return { acao: 'horaAgora' };
+  if (tem(/\b(que dia e hoje|que dia e|qual (e )?o dia|data de hoje|que data)\b/))
+    return { acao: 'dataHoje' };
+  if (tem(/\b(conta|contar|manda|fala) (uma )?piada\b/) || tem(/\bpiada\b/))
+    return { acao: 'piadaVoz' };
+  if (tem(/\b(quem te criou|quem e seu criador|quem fez voce|quem e voce|o que voce e|seu nome)\b/))
+    return { acao: 'quemCriou' };
+  if (tem(/\b(mostra|mostrar|manda|atualiza|traz|traz de volta) (o )?painel\b/) ||
+      tem(/\bcade (o )?painel\b/))
+    return { acao: 'painelVoz' };
+  if (tem(/\b(quantas|quantos) (musicas )?(tem|faltam|restam)( na fila)?\b/) ||
+      tem(/\btamanho da fila\b/))
+    return { acao: 'fila' };
+  if (tem(/\bquem pediu (essa|isso|esta)\b/))
+    return { acao: 'quemPediuEssa' };
+  if (tem(/\b(qual|como ta|como esta|quanto ta) (o )?volume\b/) ||
+      tem(/\bvolume (atual|agora)\b/))
+    return { acao: 'volumeAtual' };
+  if (/^(obrigado|obrigada|valeu|brigado|brigada|muito bom|boa|boa demais|perfeito|top|show)$/.test(resto))
+    return { acao: 'obrigadoVoz' };
+  if (/^(oi|ola|eai|eae|salve|opa|fala|bom dia|boa tarde|boa noite)$/.test(resto))
+    return { acao: 'saudacaoVoz' };
+  if (tem(/\b(cria|criar|monta|montar|quero) (um )?duo\b/) || tem(/\bduo\b/))
+    return { acao: 'duoVoz' };
   // 9) Tocar qualquer coisa: verbo em qualquer lugar da frase
   const toca = resto.match(new RegExp('\\b' + VERBOS_TOCAR_VOZ + '\\b\\s+(.+)$'));
   if (toca) {
@@ -1437,7 +1680,11 @@ const ACOES_VOZ_IA = ['tocar','proxima','pausa','continua','parar','anterior',
   'capricha','descobertaSegura','cartaSemana','todoMundoGuardou','sessaoAoVivo','voltaTempo',
   'meConhece','tituloMusical','minhaCara','semanaGenero','surpreendeDono','recadoMusical',
   'cerebroHorario','antiRepeticao','leSala','modoSala','arquivoVivo','exportarLista',
-  'importarLista','limparLista','capitulosFila','umaDeCada','lembreteMusical','estatisticaServidor'];
+  'importarLista','limparLista','capitulosFila','umaDeCada','lembreteMusical','estatisticaServidor',
+  'promocoesVoz','regrasVoz','rankingServidor','meuNivel','quemOnline','convitesVoz',
+  'limparFila','modoLiveVoz','pararDepois','tirarNumero','tocarNumero','horaAgora',
+  'dataHoje','piadaVoz','quemCriou','painelVoz','quemPediuEssa','volumeAtual',
+  'obrigadoVoz','saudacaoVoz','duoVoz','tirarDaLista'];
 function validarComandoVozIA(bruto) {
   let obj = bruto;
   if (typeof bruto === 'string') {
@@ -1462,7 +1709,12 @@ function validarComandoVozIA(bruto) {
     const min = Number(obj.minutos);
     cmd.minutos = isFinite(min) && min > 0 ? Math.min(60, Math.round(min)) : 5;
   }
-  if (['radio','filaInteligente','crossfade','modoShow','djVerdade','radioPessoal','sessaoAoVivo','antiRepeticao'].includes(obj.acao) && typeof obj.ligado === 'boolean') cmd.ligado = obj.ligado;
+  if (['radio','filaInteligente','crossfade','modoShow','djVerdade','radioPessoal','sessaoAoVivo','antiRepeticao','modoLiveVoz'].includes(obj.acao) && typeof obj.ligado === 'boolean') cmd.ligado = obj.ligado;
+  if (['tirarNumero','tocarNumero'].includes(obj.acao)) {
+    const n = Number(obj.numero);
+    if (!isFinite(n) || n < 1) return null;
+    cmd.numero = Math.min(500, Math.round(n));
+  }
   if (obj.acao === 'modoSala') {
     cmd.modo = ['festa','conversa','live'].includes(obj.modo) ? obj.modo : 'festa';
     cmd.ligado = obj.ligado !== false;
@@ -1512,6 +1764,23 @@ function volumeModoLive(volume, donoFalando, ligado) {
   if (!ligado || !donoFalando) return v;
   return Math.max(5, Math.round(v * 0.3)); // abaixa pra ouvir o dono
 }
+// v90 (bug do senhor: "o som esta baixando sozinho com o modo de voz
+// desligado"): o abaixar-pra-ouvir SO pode agir com pedido por voz
+// LIGADO e fala de verdade confirmada; desligou, volta na hora e nunca
+// fica baixo. Idem modo live e crossfade: desligado = fator 1, sempre.
+function fatorAbaixamentoVoz(session, abaixarLigado) {
+  // v92: so abaixa se o senhor LIGOU 'Abaixar musica quando falar' no
+  // Menu > Extras. Padrao desligado = fator 1 sempre, fale quem falar.
+  return (abaixarLigado && session && session.pedidoVoz && session.abaixandoVoz) ? 0.15 : 1;
+}
+function fatorFade(session, crossfadeLigado) {
+  if (!crossfadeLigado) return 1;
+  const f = session && typeof session.fadeFator === 'number' ? session.fadeFator : 1;
+  return Math.max(0.1, Math.min(1, f));
+}
+// Fala de verdade x ruido: so abaixa depois de energia de voz sustentada
+// (clique/tecla/respiro curto nao abaixa nada).
+function ehFalaDeVerdade(energiaMs) { return Number(energiaMs) >= 300; }
 function montarWav(pcm, sampleRate, canais) {
   const dados = Buffer.isBuffer(pcm) ? pcm : Buffer.from(pcm || []);
   const cab = Buffer.alloc(44);
@@ -1607,13 +1876,15 @@ function escolherSurpresa(itens, urlsRecentes, bloqueadasUrls, rand) {
 
 // --- v87 extras aprovados pelo senhor (tudo configuravel ligar/desligar) ---
 const EXTRAS_PADRAO = {
+  autocorrecao: true, // v107: ele se conserta sozinho (ordem do senhor); desliga no Menu > Extras
+  abaixarVoz: false, // v92: abaixar-pra-ouvir nasce DESLIGADO (ordem do senhor: nada abaixa o volume sozinho sem ele pedir; liga no Menu > Extras)
   karaoke: true, duelo: true, genero: true, alarme: true, resumoNoite: true,
   boasVindasMusica: true, aniversarioMusica: true, enqueteVoz: true,
   sorteioVoz: true, avisaGalera: true, avisoLive: true, placarLive: true,
   clipar: true, aniversariante: true, dedicar: true, quemOuvindo: true,
   silencio: true, contagemLive: true, raid: true, adivinha: true,
   batalhaBandas: true, musicaDoDia: true, radio: false,
-  crossfade: true, refrao: true, versao: true, descoberta: true,
+  crossfade: false, refrao: true, // v90: transicao de DJ nasce DESLIGADA (baixava o som sozinha no comeco/fim de cada musica; liga no Menu > Extras quem quiser) versao: true, descoberta: true,
   filaInteligente: false, salvaSessao: true, musicaDoJogo: true, modoShow: true,
   djVerdade: true, pedidoFoto: true, musicaFilme: true, maratona: true, galeraAma: true,
   perfilMusical: true,
@@ -1638,6 +1909,8 @@ const EXTRAS_PADRAO = {
   todoMundoGuardou: true, sessaoAoVivo: true, voltaTempo: true,
 };
 const EXTRAS_NOMES = {
+  autocorrecao: '🩺 Autocorreção (ele se conserta sozinho)',
+  abaixarVoz: '🔉 Abaixar música quando falar',
   karaoke: '🎤 Karaokê', duelo: '⚔️ Duelo de DJs', genero: '🎸 Modo gênero',
   alarme: '⏰ Alarme musical', resumoNoite: '🌙 Resumo da noite',
   boasVindasMusica: '👋 Boas-vindas com preferida',
@@ -1707,6 +1980,110 @@ function normalizarExtras(dados) {
       { hora: 18, genero: 'sertanejo' }, { hora: 22, genero: 'relax' }],
   };
 }
+// [v107-autocorrecao-core-inicio]
+// v107 (ordem do senhor): IA/vigia DENTRO do Golem pra ele mesmo ir
+// corrigindo os proprios erros quando comecarem a dar, direto, sem
+// depender de chamarem o Jarvis. Regras de seguranca (nunca quebrar):
+// - So correcoes CONHECIDAS e seguras, desta lista fechada. A IA
+//   gratuita (Groq/Gemini que o bot ja tem) so DIAGNOSTICA e escolhe
+//   uma correcao DA LISTA; resposta fora da lista e rejeitada.
+// - NUNCA reescreve o proprio codigo sozinho, nunca mexe em chave,
+//   nunca publica nada. Se precisar de mudanca de codigo, prepara o
+//   diagnostico, registra e avisa no #golem-controle.
+// - Cooldown e teto de tentativas: se corrigiu e o erro continua, ele
+//   para de tentar e escala com diagnostico (nada de loop infinito).
+const AUTOCORRECOES = {
+  'reiniciar-escuta': 'refiz a escuta do canal de voz',
+  'trocar-provedor-transcricao': 'troquei o provedor de transcricao (Groq/Gemini/local)',
+  'encerrar-servidor-orfao': 'encerrei o servidor de transcricao orfao e subi o certo',
+  'recriar-painel': 'recriei o painel Tocando agora',
+  'limpar-fila-transcricao': 'destravei a fila de transcricao de voz',
+  'restaurar-volume': 'restaurei o volume que estava preso',
+  'destravar-fila-musica': 'destravei a fila de musica',
+  'limpar-cache-busca': 'limpei so o cache vencido/falho de busca/stream (o valido fica quente)',
+  'nenhuma': 'nenhuma correcao segura conhecida',
+};
+function sanitizarLogAutocorrecao(texto) {
+  return String(texto || '')
+    .replace(/Bearer\s+\S+/gi, 'Bearer [escondido]')
+    .replace(/(token|api[_-]?key|senha|password|secret|authorization)\s*[:=]\s*\S+/gi, '$1=[escondido]')
+    .replace(/[A-Za-z0-9_-]{40,}/g, '[escondido]')
+    .slice(0, 600);
+}
+// Classifica um erro pelo texto do log -> correcao segura conhecida.
+// null = desconhecido (vai pra IA diagnosticar; sem correcao, so avisa).
+function classificarErroAutocorrecao(texto) {
+  const t = String(texto || '').toLowerCase();
+  if (/orfao|whisper residente nao respondeu|whisper residente nao subiu/.test(t)) {
+    return { tipo: 'servidor-orfao', correcao: 'encerrar-servidor-orfao',
+      rotulo: 'servidor de transcricao orfao/travado' };
+  }
+  if (/groq transcricao no limite|gemini transcricao no limite|whisper nao transcreveu|sem transcricao|transcricao suspeita/.test(t)) {
+    return { tipo: 'transcricao', correcao: 'trocar-provedor-transcricao',
+      rotulo: 'transcricao de voz falhando' };
+  }
+  if (/\[painel\]|painel.*(falhou|sumiu|outra musica)/.test(t)) {
+    return { tipo: 'painel', correcao: 'recriar-painel',
+      rotulo: 'painel Tocando agora com problema' };
+  }
+  if (/\[voz\]|conexao de voz|escuta|receiver|subscribe|nao consegui escutar|erro captura|erro fila/.test(t)) {
+    return { tipo: 'escuta', correcao: 'reiniciar-escuta',
+      rotulo: 'escuta do canal de voz falhando' };
+  }
+  if (/\[volume\]|volume preso|abaixou pedido-voz|abaixou modo-live/.test(t)) {
+    return { tipo: 'volume', correcao: 'restaurar-volume',
+      rotulo: 'volume preso/abaixando sozinho' };
+  }
+  if (/\[erro player\]|\[auto\] erro|fila.*trav|advancing/.test(t)) {
+    return { tipo: 'fila-musica', correcao: 'destravar-fila-musica',
+      rotulo: 'fila/player de musica travado' };
+  }
+  if (/\[ffmpeg\]|\[ytdlp\]|yt-dlp|ffmpeg/.test(t)) {
+    return { tipo: 'ferramenta', correcao: 'limpar-cache-busca',
+      rotulo: 'ferramenta de musica (ffmpeg/yt-dlp) falhando' };
+  }
+  return null;
+}
+// Decisao com cooldown + teto: agir, esperar ou escalar (parar e avisar).
+function decidirAutocorrecao(estado, agora) {
+  const e = estado || {};
+  if (!e.ligado) return 'desligado';
+  const tentativas = (e.tentativas || []).filter((ts) => agora - ts < 30 * 60 * 1000);
+  if (tentativas.length >= 3) return 'escalar';
+  if (e.ultimaCorrecaoEm && agora - e.ultimaCorrecaoEm < 3 * 60 * 1000) return 'esperar';
+  return 'agir';
+}
+// Valida o diagnostico da IA: so aceita correcao da lista fechada.
+function validarDiagnosticoAutocorrecao(textoIa) {
+  try {
+    const m = String(textoIa || '').match(/\{[\s\S]*\}/);
+    if (!m) return null;
+    const j = JSON.parse(m[0]);
+    const correcao = String(j.correcao || 'nenhuma');
+    if (!Object.prototype.hasOwnProperty.call(AUTOCORRECOES, correcao)) return null;
+    return {
+      causa: sanitizarLogAutocorrecao(String(j.causa || '')).slice(0, 300),
+      correcao,
+      precisaCodigo: !!j.precisa_codigo,
+    };
+  } catch (_) { return null; }
+}
+function montarAvisoAutocorrecao(info) {
+  const i = info || {};
+  if (i.escalou) {
+    return '🩺 **Autocorreção do Golem** (v' + i.versao + ', PC ' + i.pc + ')\n' +
+      'O problema **' + i.rotulo + '** continuou mesmo depois de eu tentar corrigir sozinho.\n' +
+      (i.causa ? 'Diagnóstico da IA gratuita: ' + i.causa + '\n' : '') +
+      'Isso parece precisar de ajuste no código — deixei tudo registrado em `autocorrecao.log` ' +
+      'para o Jarvis corrigir. Não mexi em código nem em chave nenhuma.';
+  }
+  return '🩺 **Autocorreção do Golem** (v' + i.versao + ', PC ' + i.pc + ')\n' +
+    'Notei **' + i.rotulo + '** se repetindo e já corrigi sozinho: ' +
+    (AUTOCORRECOES[i.correcao] || i.correcao) + '.\n' +
+    (i.causa ? 'Diagnóstico da IA gratuita: ' + i.causa + '\n' : '') +
+    'Registrado em `autocorrecao.log`. Se voltar, tento de novo; se insistir, aviso aqui.';
+}
+// [v107-autocorrecao-core-fim]
 const GENEROS_VOZ = {
   rock: 'rock classicos hits', metal: 'heavy metal hits', pop: 'pop hits atuais',
   sertanejo: 'sertanejo hits', pagode: 'pagode hits', funk: 'funk hits',
@@ -2509,13 +2886,36 @@ function volumeEfetivo(session) {
   return (!session || session.mutado) ? 0 : limitarVolume(session.volume);
 }
 function aplicarVolume(session) {
-  const r = session && session.resource;
+  if (!session) return;
+  // Auto-cura v90: estado preso de abaixamento com o recurso desligado
+  // e limpo aqui, no caminho central — nunca fica baixo sozinho.
+  let abaixarVozLigado = false;
+  try { abaixarVozLigado = typeof extraLigado === 'function' && extraLigado('abaixarVoz'); } catch (_) {}
+  if ((!session.pedidoVoz || !abaixarVozLigado) && session.abaixandoVoz) session.abaixandoVoz = false;
+  if (!session.modoLive && session.donoFalando) session.donoFalando = false;
+  let crossfadeLigado = false;
+  try { crossfadeLigado = typeof extraLigado === 'function' && extraLigado('crossfade'); } catch (_) {}
+  if (!crossfadeLigado && session.fadeFator !== 1) {
+    session.fadeFator = 1;
+    if (session.fadeTimer) { clearInterval(session.fadeTimer); session.fadeTimer = null; }
+  }
+  const r = session.resource;
   if (r && r.volume && typeof r.volume.setVolume === 'function') {
     const base = volumeEfetivo(session);
     const v = (session.mutado ? 0 : volumeModoLive(base, !!session.donoFalando, !!session.modoLive)) *
-      (typeof session.fadeFator === 'number' ? session.fadeFator : 1); // crossfade DJ
+      fatorFade(session, crossfadeLigado) * // crossfade DJ (so se ligado no Menu)
+      fatorAbaixamentoVoz(session, abaixarVozLigado); // v92: so se o senhor ligou no Menu > Extras
     try { r.volume.setVolume(v / 100); } catch (_) {}
   }
+}
+// Desligar voz/live devolve o volume NA HORA (v90).
+function restaurarVolumeCheio(session) {
+  if (!session) return;
+  session.abaixandoVoz = false;
+  session.donoFalando = false;
+  if (session.timerLive) { clearTimeout(session.timerLive); session.timerLive = null; }
+  if (session.timerRestaurarVoz) { clearTimeout(session.timerRestaurarVoz); session.timerRestaurarVoz = null; }
+  aplicarVolume(session);
 }
 function passoVolume(atual, direcao) {
   // Passo que nao obriga clicar 40 vezes: 10 ate 100%, 25 ate 200%, 50 acima
@@ -2765,23 +3165,27 @@ async function buscarMusicaAutomatica(session) {
   // as 10 ultimas bloqueadas) e tenta de novo — nunca para por esgotar.
   for (let rodada = 0; rodada < 4; rodada++) {
     const temas = [...TEMAS_AUTO].sort(() => Math.random() - 0.5);
-    let achouAlguma = false;
-    let temasEsgotados = 0;
-    for (const tema of temas) {
+    // v91: 4 temas ao mesmo tempo (era um de cada vez — a busca do
+    // automatico era a maior espera entre uma musica e outra).
+    const resultados = await Promise.all(temas.slice(0, 4).map(async (tema) => {
       try {
-        const data = await runYtDlpJson(['--flat-playlist', '--dump-single-json', '--no-warnings', 'ytsearch30:' + tema]);
-        const validas = (data.entries || []).filter(ehMusicaDeVerdade);
-        if (validas.length) achouAlguma = true;
-        const entries = validas.filter((e) => !session.autoTocadas.has(e.id));
-        if (!entries.length) { if (validas.length && ++temasEsgotados >= 3) break; continue; }
-        const e = entries[Math.floor(Math.random() * entries.length)];
-        session.autoTocadas.add(e.id);
-        if (session.autoTocadas.size > 200) {
-          // Historico grande demais: solta as 100 mais antigas (Set guarda a ordem)
-          for (const id of [...session.autoTocadas].slice(0, 100)) session.autoTocadas.delete(id);
-        }
-        return { title: e.title || tema, url: e.webpage_url || 'https://www.youtube.com/watch?v=' + e.id, automatica: true };
-      } catch (err) { console.error('[AUTO] Busca falhou:', err.message); }
+        const data = await runYtDlpJson(['--flat-playlist', '--dump-single-json',
+          '--no-warnings', '--socket-timeout', '10', '--retries', '2',
+          'ytsearch30:' + tema], 30000);
+        return { tema, validas: (data.entries || []).filter(ehMusicaDeVerdade) };
+      } catch (err) { console.error('[AUTO] Busca falhou:', err.message); return { tema, validas: [] }; }
+    }));
+    let achouAlguma = false;
+    for (const { tema, validas } of resultados) {
+      if (validas.length) achouAlguma = true;
+      const entries = validas.filter((e) => !session.autoTocadas.has(e.id));
+      if (!entries.length) continue;
+      const e = entries[Math.floor(Math.random() * entries.length)];
+      session.autoTocadas.add(e.id);
+      if (session.autoTocadas.size > 200) {
+        for (const id of [...session.autoTocadas].slice(0, 100)) session.autoTocadas.delete(id);
+      }
+      return { title: e.title || tema, url: e.webpage_url || 'https://www.youtube.com/watch?v=' + e.id, automatica: true, duration: Number(e.duration) || null, thumbnail: e.thumbnail || null };
     }
     if (achouAlguma && session.autoTocadas.size) {
       const liberar = Math.max(1, session.autoTocadas.size - 10);
@@ -2819,16 +3223,20 @@ function iniciarCrossfade(session) {
   session.fadeFator = 1;
   if (typeof extraLigado !== 'function' || !extraLigado('crossfade')) return;
   const inicio = Date.now();
-  session.fadeFator = 0.15;
+  session.fadeFator = 0.5; // v90: suave (era 0.15, parecia o som sumindo)
   aplicarVolume(session);
   session.fadeTimer = setInterval(() => {
-    if (!session.current) { clearInterval(session.fadeTimer); session.fadeTimer = null; return; }
+    if (!session.current) {
+      clearInterval(session.fadeTimer); session.fadeTimer = null;
+      session.fadeFator = 1; aplicarVolume(session); // nunca fica baixo
+      return;
+    }
     const decorrido = (Date.now() - inicio) / 1000;
     const pos = posicaoAtualSegundos(session);
     const dur = Number(session.current.duration) || 0;
-    let fator = Math.min(1, 0.15 + decorrido / 3); // sobe em ~3s
-    if (dur > 20 && dur - pos < 4 && dur - pos > 0) {
-      fator = Math.min(fator, Math.max(0.1, (dur - pos) / 4)); // desce no fim
+    let fator = Math.min(1, 0.5 + decorrido / 3); // sobe em ~1,5s
+    if (dur > 20 && dur - pos < 2 && dur - pos > 0) {
+      fator = Math.min(fator, Math.max(0.5, 0.5 + (dur - pos) / 4)); // desce so um pouco no fim
     }
     if (Math.abs(fator - session.fadeFator) > 0.03) {
       session.fadeFator = fator;
@@ -2837,7 +3245,144 @@ function iniciarCrossfade(session) {
   }, 400);
   if (session.fadeTimer.unref) session.fadeTimer.unref();
 }
-function playNext(guildId) {
+// v90 pre-carga: enquanto uma toca, a proxima ja resolve a URL direta do
+// stream (yt-dlp -g) e fica pronta; na troca o ffmpeg abre direto, sem
+// esperar extracao. Cache por URL (link direto expira: 2h de validade).
+const cacheStream = new Map(); // url -> { ts, direta }
+const CACHE_STREAM_MS = 2 * 60 * 60 * 1000;
+// v116: Innertube direto (cliente android_vr, mesmo que o yt-dlp usa)
+// sem spawn de processo: se a rede residencial deixar, resolve em
+// <1s contra 6-12s do yt-dlp. Bloqueou/falhou = corrida segue no yt-dlp.
+async function resolverStreamInnertube(url) {
+  const id = (String(url).match(/[?&]v=([\w-]{11})/) ||
+    String(url).match(/youtu\.be\/([\w-]{11})/) || [])[1];
+  if (!id) return null;
+  try {
+    const resp = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent': 'com.google.android.apps.youtube.vr.oculus/1.62.27 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
+        'X-YouTube-Client-Name': '28',
+        'X-YouTube-Client-Version': '1.62.27',
+      },
+      body: JSON.stringify({
+        context: { client: { clientName: 'ANDROID_VR', clientVersion: '1.62.27',
+          deviceMake: 'Oculus', deviceModel: 'Quest 3', osName: 'Android',
+          osVersion: '12L', androidSdkVersion: 32, hl: 'pt', gl: 'BR',
+          utcOffsetMinutes: -180 } },
+        videoId: id,
+        playbackContext: { contentPlaybackContext: { html5Preference: 'HTML5_PREF_WANTS' } },
+        racyCheckOk: true, contentCheckOk: true,
+      }),
+      signal: AbortSignal.timeout(4000),
+    });
+    if (!resp.ok) return null;
+    const j = await resp.json().catch(() => null);
+    const formatos = (j && j.streamingData && j.streamingData.adaptiveFormats) || [];
+    const audios = formatos.filter((f) => f && f.url &&
+      String(f.mimeType || '').startsWith('audio'));
+    if (!audios.length) return null;
+    audios.sort((a, b) => (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0));
+    return audios[0].url;
+  } catch (_) { return null; }
+}
+function resolverStreamDireto(url) {
+  const hit = cacheStream.get(url);
+  if (hit && hit.direta && Date.now() - hit.ts < CACHE_STREAM_MS) return Promise.resolve(hit.direta);
+  if (hit && hit.promessa) return hit.promessa;
+  const t0 = Date.now();
+  const procs = [];
+  const promessa = new Promise((resolve) => {
+    let acabou = false;
+    let restantes = 0;
+    const terminar = (direta, cliente) => {
+      if (acabou) return;
+      if (direta) {
+        acabou = true;
+        for (const pr of procs) { try { pr.kill('SIGKILL'); } catch (_) {} }
+        cacheStream.set(url, { ts: Date.now(), direta });
+        temposLog('stream-resolvido ' + cliente + ' em ' + (Date.now() - t0) + 'ms');
+        resolve(direta);
+      } else if (--restantes <= 0) {
+        acabou = true;
+        cacheStream.delete(url);
+        resolve(null);
+      }
+    };
+    // v115: extracao levava 8-12s (preload/espera-stream no tempos.log).
+    // Dois clientes em corrida, primeiro que entregar vence e mata o outro.
+    const tentativas = [
+      { cliente: 'padrao', extras: [] },
+      { cliente: 'android_vr', extras: ['--extractor-args', 'youtube:player_client=android_vr;player_skip=webpage,configs'] },
+    ];
+    restantes = tentativas.length + 1; // + Innertube direto
+    resolverStreamInnertube(url)
+      .then((direta) => terminar(direta, 'innertube'))
+      .catch(() => terminar(null, 'innertube'));
+    for (const t of tentativas) {
+      const proc = spawn('yt-dlp', [...argsYtDlpRapido(), ...t.extras,
+        '-g', '-f', 'bestaudio/best', '--no-playlist',
+        '--no-warnings', '--quiet', '--socket-timeout', '10', '--retries', '1', url],
+        { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+      procs.push(proc);
+      let out = '';
+      const timer = setTimeout(() => { try { proc.kill('SIGKILL'); } catch (_) {} terminar(null, t.cliente); }, 30000);
+      proc.stdout.on('data', (d) => { out += d.toString(); });
+      proc.on('error', () => { clearTimeout(timer); terminar(null, t.cliente); });
+      proc.on('close', (code) => {
+        clearTimeout(timer);
+        const direta = code === 0 ? out.trim().split('\n')[0] : null;
+        terminar(direta && /^https?:\/\//.test(direta) ? direta : null, t.cliente);
+      });
+    }
+  });
+  cacheStream.set(url, { ts: 0, direta: null, promessa, proc: procs[0] || null, procs });
+  return promessa;
+}
+function agendarPreload(session) {
+  try {
+    // v112: preload das DUAS proximas (pular duas vezes seguidas nao
+    // espera extracao) + proxima do automatico.
+    const candidatas = [...(session.queue || []).slice(0, 2),
+      ...(session.proximaAuto ? [session.proximaAuto] : [])];
+    for (const proxima of candidatas) {
+      if (!proxima || !proxima.url || proxima.preloadFalhou) continue;
+      const hit = cacheStream.get(proxima.url);
+      if (hit && (hit.promessa || (hit.direta && Date.now() - hit.ts < CACHE_STREAM_MS))) continue;
+      const t0 = Date.now();
+      resolverStreamDireto(proxima.url).then((direta) => {
+        if (direta) temposLog('preload "' + String(proxima.title || '').slice(0, 50) +
+          '" pronto em ' + (Date.now() - t0) + 'ms');
+      }).catch(() => {});
+    }
+    // Automatico: ja deixa a proxima do automatico achada enquanto toca.
+    if (session.autoplay !== false && session.current && !(session.queue || []).length &&
+        !session.proximaAuto && !session.buscandoAuto) {
+      session.buscandoAuto = true;
+      buscarMusicaAutomatica(session).then((auto) => {
+        session.buscandoAuto = false;
+        if (auto && !session.proximaAuto) {
+          session.proximaAuto = auto;
+          if (auto.url) resolverStreamDireto(auto.url).catch(() => {});
+        }
+      }).catch(() => { session.buscandoAuto = false; });
+    }
+  } catch (_) {}
+}
+// v112: preload nao espera a troca: a cada 4s confere se a proxima da
+// fila ja esta quente (musica pedida no meio da faixa entra quente).
+const timerPreloadQuente = setInterval(() => {
+  try {
+    for (const session of sessions.values()) {
+      if (session && session.current && ((session.queue || []).length || session.proximaAuto)) {
+        agendarPreload(session);
+      }
+    }
+  } catch (_) {}
+}, 4000);
+if (timerPreloadQuente.unref) timerPreloadQuente.unref();
+async function playNext(guildId) {
   const session = sessions.get(guildId);
   if (!session || session.advancing) return;
   session.advancing = true;
@@ -2853,12 +3398,26 @@ function playNext(guildId) {
     if (session.repeticao === 'musica') session.queue.unshift(anterior);
     else if (session.repeticao === 'fila') session.queue.push(anterior);
   }
+  // v109: pular na mao tambem guarda a que estava tocando no historico,
+  // senao "Golem, volta" nao tinha pra onde voltar (so fim natural
+  // alimentava). Seek/repetir a mesma (mesma url na frente) nao duplica.
+  if (session.current && !session.fimNatural && session.queue.length &&
+      session.queue[0] && session.queue[0].url !== session.current.url) {
+    session.historico = adicionarHistorico(session.historico, session.current, Date.now());
+  }
+  const pararDepoisAtual = !!(session.pararDepoisAtual && session.current && session.fimNatural);
+  if (pararDepoisAtual) session.pararDepoisAtual = false;
   session.fimNatural = false;
   session.votosPular = new Set();
   if (typeof extraLigado === 'function' && extraLigado('filaInteligente') && session.queue.length > 2) {
     session.queue = filaInteligenteOrdenar(session.queue); // revezamento
   }
-  const track = session.queue.shift();
+  const tTroca = Date.now();
+  let track = pararDepoisAtual ? null : session.queue.shift();
+  if (!track && !pararDepoisAtual && session.proximaAuto) {
+    track = session.proximaAuto; session.proximaAuto = null;
+  }
+  if (pararDepoisAtual) session.autoplayPausadoUmaVez = true;
   if (track && session.sessaoAoVivo && session.textChannel &&
       typeof extraLigado === 'function' && extraLigado('sessaoAoVivo')) {
     enviarComPrioridade(session.textChannel,
@@ -2870,7 +3429,8 @@ function playNext(guildId) {
   session.current = track || null;
   saveQueueState(guildId);
 
-  if (!track && session.autoplay !== false && !session.buscandoAuto) {
+  if (!track && session.autoplay !== false && !session.buscandoAuto &&
+      !session.autoplayPausadoUmaVez) {
     session.buscandoAuto = true;
     buscarMusicaAutomatica(session).then((auto) => {
       session.buscandoAuto = false;
@@ -2914,19 +3474,63 @@ function playNext(guildId) {
     enviarPainelMusica(session, track, { novaMusica: true });
   }
 
-  const ytdlp = spawn('yt-dlp', [
+  // v90: stream pre-carregado = ffmpeg abre a URL direta, sem yt-dlp na
+  // troca. Sem preload (ou com offset), caminho antigo yt-dlp -> ffmpeg.
+  let hitStream = cacheStream.get(track.url);
+  // v114: URL direta tambem COM offset (retomada/volta 10s/restart):
+  // ffmpeg -ss em URL direta busca por faixa, rapido; pelo pipe do
+  // yt-dlp ele lia e descartava tudo ate a posicao (primeiro audio em
+  // 15-17s no tempos.log).
+  let urlDireta = (!track.preloadFalhou &&
+    hitStream && hitStream.direta && Date.now() - hitStream.ts < CACHE_STREAM_MS)
+    ? hitStream.direta : null;
+  // v112: sem preload pronto, ESPERA a resolucao (a que ja esta em
+  // andamento ou uma nova) em vez de abrir um segundo yt-dlp competindo
+  // pelo mesmo trabalho — era silencio de ~8s com extracao duplicada.
+  // Pular de novo durante a espera cancela esta troca (trocaSeq).
+  if (!urlDireta && !track.preloadFalhou) {
+    const seq = (session.trocaSeq = (session.trocaSeq || 0) + 1);
+    const tEspera = Date.now();
+    session.advancing = false; // pular continua respondendo durante a espera
+    const direta = await Promise.race([
+      resolverStreamDireto(track.url).catch(() => null),
+      new Promise((r) => setTimeout(() => r('__timeout__'), 15000)),
+    ]);
+    if (direta === '__timeout__') {
+      // Nao deixa a resolucao velha competindo com o pipe de reserva.
+      const entrada = cacheStream.get(track.url);
+      try { for (const pr of (entrada && entrada.procs) || [entrada && entrada.proc]) if (pr) pr.kill('SIGKILL'); } catch (_) {}
+      cacheStream.delete(track.url);
+    }
+    if (seq !== session.trocaSeq || session.current !== track) return;
+    session.advancing = true;
+    if (direta && direta !== '__timeout__') {
+      urlDireta = direta;
+      temposLog('troca espera-stream "' + String(track.title || '').slice(0, 50) +
+        '" ' + (Date.now() - tEspera) + 'ms');
+    }
+  }
+  temposLog('troca "' + String(track.title || '').slice(0, 50) + '" ' +
+    (urlDireta ? 'COM preload' : 'sem preload') + ' inicio');
+  const ytdlp = urlDireta ? null : spawn('yt-dlp', [
+    ...argsYtDlpRapido(),
     '-f', 'bestaudio/best',
     '-o', '-',
     '--no-playlist',
     '--quiet',
     '--no-warnings',
+    '--socket-timeout', '10', '--retries', '2',
     track.url,
   ], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
 
   const ffmpeg = spawn('ffmpeg', [
+    '-nostdin',
+    ...(urlDireta ? ['-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5',
+      '-user_agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36'] : []),
     ...(session.currentOffset > 3 ? ['-ss', String(Math.floor(session.currentOffset))] : []),
-    '-i', 'pipe:0',
+    '-i', urlDireta || 'pipe:0',
     '-analyzeduration', '0',
+    '-probesize', '32768',
     '-loglevel', 'error', // v87: warning do ffmpeg (estimating duration etc.) nao e erro; era isso que disparava o aviso repetido
     '-f', 's16le',
     '-ar', '48000',
@@ -2937,7 +3541,7 @@ function playNext(guildId) {
   session.ytdlp = ytdlp;
   session.ffmpeg = ffmpeg;
 
-  ytdlp.stdout.pipe(ffmpeg.stdin);
+  if (ytdlp) ytdlp.stdout.pipe(ffmpeg.stdin);
   // v87 (print do senhor 00:45): o stderr do ffmpeg/yt-dlp traz avisos
   // normais a cada musica; jogar cada pedaco no console.error fazia o
   // contador de "erro repetido" disparar (FFMPEG 5x em 10min) mesmo com a
@@ -2964,18 +3568,23 @@ function playNext(guildId) {
       }
     });
   };
-  ouvirStderr(ytdlp, 'ytdlp');
+  if (ytdlp) ouvirStderr(ytdlp, 'ytdlp');
   ouvirStderr(ffmpeg, 'ffmpeg');
   session.stderrUltimaFaixa = stderrGuardado;
-  ytdlp.on('error', (err) => { console.error('[ERRO YTDLP]', err.message); avisoErroSistema('falta-ytdlp', 'Nao consigo tocar musica porque falta uma ferramenta neste PC.', ['Instalar o yt-dlp neste PC (o instalador do Golem faz isso)', 'Depois reiniciar o Golem']); });
+  if (ytdlp) ytdlp.on('error', (err) => { console.error('[ERRO YTDLP]', err.message); avisoErroSistema('falta-ytdlp', 'Nao consigo tocar musica porque falta uma ferramenta neste PC.', ['Instalar o yt-dlp neste PC (o instalador do Golem faz isso)', 'Depois reiniciar o Golem']); });
   ffmpeg.on('error', (err) => { console.error('[ERRO FFMPEG]', err.message); avisoErroSistema('falta-ffmpeg', 'Nao consigo tocar musica porque falta uma ferramenta neste PC.', ['Instalar o ffmpeg neste PC (o instalador do Golem faz isso)', 'Depois reiniciar o Golem']); });
   ffmpeg.stdin.on('error', () => {});
-  ytdlp.stdout.on('error', () => {});
+  if (ytdlp) ytdlp.stdout.on('error', () => {});
 
   // Se o audio morrer no meio (yt-dlp/ffmpeg cair), retoma a mesma musica da posicao
   ffmpeg.on('close', () => {
     if (session.ffmpeg !== ffmpeg || session.current !== track || session.advancing) return;
     const pos = Math.floor((session.currentOffset || 0) + (session.currentStart ? (Date.now() - session.currentStart) / 1000 : 0));
+    if (urlDireta && pos < 5) {
+      // Link direto falhou no comeco: esquece o cache e vai pelo yt-dlp.
+      cacheStream.delete(track.url); track.preloadFalhou = true;
+      temposLog('troca preload FALHOU, voltando pro yt-dlp: "' + String(track.title || '').slice(0, 50) + '"');
+    }
     console.log('[AUDIO] Stream caiu em ' + pos + 's, retomando a mesma musica.');
     track.retomadas = (track.retomadas || 0) + 1;
     if (track.retomadas > 3) { console.log('[AUDIO] Retomadas demais, pulando.'); session.current = null; setTimeout(() => playNext(guildId), 500); return; }
@@ -2990,6 +3599,15 @@ function playNext(guildId) {
   aplicarVolume(session);
   session.advancing = false;
   session.player.play(resource);
+  try {
+    ffmpeg.stdout.once('data', () => {
+      temposLog('primeiro-audio "' + String(track.title || '').slice(0, 50) +
+        '" em ' + (Date.now() - tTroca) + 'ms' + (urlDireta ? ' (preload)' : ' (yt-dlp)'));
+    });
+  } catch (_) {}
+  temposLog('troca "' + String(track.title || '').slice(0, 50) + '" tocando em ' +
+    (Date.now() - tTroca) + 'ms' + (urlDireta ? ' (preload)' : ''));
+  agendarPreload(session); // proxima ja fica pronta enquanto esta toca
   iniciarCrossfade(session); // transicao de DJ (fade in/out, configuravel)
   if (session.modoShow && session.textChannel) {
     enviarTemporario(session.textChannel, '🎙️ **E agora, senhoras e senhores:** **' +
@@ -3045,11 +3663,15 @@ function gravarEstadoPlay() {
 }
 
 async function createSession(guild, voiceChannel, textChannel) {
+  const cfgInicial = carregarMusicaConfig();
   const connection = joinVoiceChannel({
     channelId: voiceChannel.id,
     guildId: guild.id,
     adapterCreator: guild.voiceAdapterCreator,
-    selfDeaf: true,
+    // v89: se pedido por voz/modo live ja estavam ligados, entra ouvindo
+    // de verdade (selfDeaf false) em vez de entrar surdo e depender de
+    // um segundo join pra comecar a escutar.
+    selfDeaf: !(cfgInicial.pedidoVoz || cfgInicial.modoLive),
   });
   await entersState(connection, VoiceConnectionStatus.Ready, 15000);
 
@@ -3121,6 +3743,10 @@ async function ensureSession(message) {
   if (session) {
     session.textChannel = canalDeMusica(message.guild) || message.channel;
     session.voiceChannelId = voiceChannel.id;
+    if ((session.pedidoVoz || session.modoLive) && !session.escutando) {
+      garantirEscuta(session, message.guild).catch((e) =>
+        console.error('[VOZ] Nao consegui escutar:', e.message));
+    }
     return session;
   }
   return createSession(message.guild, voiceChannel, message.channel);
@@ -7073,6 +7699,7 @@ client.on('messageCreate', async (message) => {
       return message.reply('Entre em um canal de voz primeiro antes de usar `tocar`.');
     }
 
+    const tComandoEscrito = Date.now();
     const statusMsg = await message.reply(linkSemComando
       ? (linkSemComando.tipo === 'playlist'
         ? '🎧 Playlist reconhecida: pegando ela inteira...'
@@ -7105,6 +7732,7 @@ client.on('messageCreate', async (message) => {
     }
 
     if (wasIdle) playNext(message.guild.id);
+    temposLog('comando-escrito tocar em ' + (Date.now() - tComandoEscrito) + 'ms');
   } catch (err) {
     console.error('[ERRO]', err);
     message.reply('Deu um erro aqui: `' + err.message + '`').catch(() => {});
@@ -8083,8 +8711,30 @@ function payloadHistorico(session) {
 // --- Escuta do canal de voz (modo live + pedido por voz) ---
 // Precisa entrar sem selfDeaf pra receber audio/fala. So liga quando o
 // chefe liga modo live ou pedido por voz (voz DESLIGADO por padrao).
+//
+// v89 (bug ao vivo do senhor: "so respondeu uma vez e colocou musica
+// aleatoria"): a captura ficava PRESA durante transcricao + IA + busca
+// (dezenas de segundos) e toda fala nesse meio era descartada calada;
+// o stream de audio tambem nao era destruido no fim, e o
+// @discordjs/voice devolve a MESMA assinatura morta no proximo
+// subscribe. Agora: captura e processamento sao separados (fila por
+// pessoa), o stream e destruido sempre, a musica abaixa enquanto a
+// pessoa fala, tudo fica registrado em voz.log e, em duvida, ele
+// confirma antes de tocar em vez de tocar qualquer uma.
+function vozLog(linha) {
+  try {
+    const arq = path.join(__dirname, 'voz.log');
+    try {
+      if (fs.existsSync(arq) && fs.statSync(arq).size > 1024 * 1024) {
+        fs.renameSync(arq, path.join(__dirname, 'voz-velho.log'));
+      }
+    } catch (_) {}
+    fs.appendFileSync(arq, '[' + new Date().toISOString() + '] ' +
+      String(linha).replace(/\s+/g, ' ').slice(0, 500) + '\n');
+  } catch (_) {}
+}
 async function garantirEscuta(session, guild) {
-  if (!session || session.escutando) return true;
+  if (!session) return false;
   const canal = guild && session.voiceChannelId
     ? guild.channels.cache.get(session.voiceChannelId) : null;
   if (!canal) throw new Error('canal de voz nao encontrado');
@@ -8095,79 +8745,483 @@ async function garantirEscuta(session, guild) {
   await entersState(connection, VoiceConnectionStatus.Ready, 15000);
   session.connection = connection;
   connection.subscribe(session.player);
+  if (session.escutaConnection === connection && session.escutando) return true;
+  session.escutaConnection = connection;
   session.escutando = true;
+  connection.on('stateChange', (_antes, depois) => {
+    if (depois && (depois.status === VoiceConnectionStatus.Destroyed ||
+        depois.status === VoiceConnectionStatus.Disconnected)) {
+      // Conexao caiu: marca pra escuta ser refeita pelo vigia abaixo,
+      // em vez de fingir que continua ouvindo pra sempre.
+      if (session.escutaConnection === connection) session.escutando = false;
+      vozLog('conexao de voz ' + depois.status + ' — escuta sera refeita');
+    }
+  });
   const receiver = connection.receiver;
   receiver.speaking.on('start', (userId) => {
     try {
       const donoId = guild.ownerId;
-      if (session.modoLive && userId === donoId) {
+      // v91: modo live SO reage ao dono do servidor (Ivan) falando —
+      // qualquer outra pessoa no voz NAO abaixa nada. Cada abaixada fica
+      // registrada no voz.log com quem disparou, pra provar.
+      if (session.modoLive && userId === donoId && !session.donoFalando) {
         session.donoFalando = true;
+        session.donoFalandoEm = Date.now();
         if (session.timerLive) clearTimeout(session.timerLive);
+        vozLog('ABAIXOU modo-live: dono do servidor (' + userId + ') falou');
         aplicarVolume(session);
+      } else if (session.modoLive && userId === donoId) {
+        session.donoFalandoEm = Date.now();
+        if (session.timerLive) clearTimeout(session.timerLive);
       }
       if (session.pedidoVoz && userId !== client.user.id) {
-        escutarPedidoVoz(session, guild, userId).catch((e) =>
-          console.error('[VOZ]', e && e.message));
+        capturarFalaVoz(session, guild, userId).catch((e) => {
+          vozLog('erro captura ' + userId + ': ' + (e && e.message));
+          console.error('[VOZ]', e && e.message);
+        });
       }
     } catch (e) { console.error('[VOZ]', e && e.message); }
   });
   receiver.speaking.on('end', (userId) => {
-    if (session.modoLive && userId === guild.ownerId) {
+    if (userId === guild.ownerId && session.donoFalando) {
       if (session.timerLive) clearTimeout(session.timerLive);
+      // v91 anti-oscilacao: so volta depois de 2,5s de silencio do dono
+      // (era 800ms: abaixava/aumentava a cada pausa entre palavras).
       session.timerLive = setTimeout(() => {
         session.donoFalando = false;
+        vozLog('VOLTOU modo-live: dono parou de falar');
         aplicarVolume(session);
-      }, 800);
+      }, 2500);
       if (session.timerLive.unref) session.timerLive.unref();
     }
   });
+  vozLog('escuta ligada no canal ' + canal.id);
   return true;
 }
-const escutandoUsuario = new Set();
+// Vigia da escuta: se a conexao cair ou a escuta se perder, refaz sozinho.
+const vigiaEscuta = setInterval(() => {
+  for (const session of sessions.values()) {
+    try {
+      // v90: cura volume preso (abaixado sem captura, dono "falando" velho)
+      if (session.abaixandoVoz && !session.capturasAtivas) {
+        session.abaixandoVoz = false; aplicarVolume(session);
+      }
+      if (session.donoFalando && Date.now() - (session.donoFalandoEm || 0) > 15000) {
+        session.donoFalando = false; aplicarVolume(session);
+      }
+      if (!session.pedidoVoz && !session.modoLive) continue;
+      const guild = session.guildRef ||
+        (session.guildId ? client.guilds.cache.get(session.guildId) : null);
+      if (!guild) continue;
+      const estado = session.connection && session.connection.state &&
+        session.connection.state.status;
+      if (!session.escutando || estado !== VoiceConnectionStatus.Ready) {
+        garantirEscuta(session, guild).catch((e) =>
+          vozLog('vigia nao conseguiu reescutar: ' + (e && e.message)));
+      }
+    } catch (_) {}
+  }
+}, 20000);
+if (vigiaEscuta.unref) vigiaEscuta.unref();
+
+const filasVoz = new Map(); // guild:user -> { capturando, fila: [], processando }
 const esperandoTrecho = new Map();
-const dmTocando = new Map(); // token -> musica da DM 'tocando agora' // guild:user -> quando pediu 'que musica e essa'
-async function escutarPedidoVoz(session, guild, userId) {
+const confirmacoesVoz = new Map(); // token -> { tracks, pedido, userId, guildId, expira }
+const dmTocando = new Map(); // token -> musica da DM 'tocando agora'
+function estadoFilaVoz(chave) {
+  let e = filasVoz.get(chave);
+  if (!e) { e = { capturando: false, fila: [], processando: false, ultimoAviso: 0 }; filasVoz.set(chave, e); }
+  return e;
+}
+async function capturarFalaVoz(session, guild, userId) {
   const chave = guild.id + ':' + userId;
-  if (escutandoUsuario.has(chave)) return;
-  escutandoUsuario.add(chave);
+  const estado = estadoFilaVoz(chave);
+  if (estado.capturando) return; // ja capturando esta fala
+  estado.capturando = true;
+  // v90: NAO abaixa no primeiro som. So abaixa com pedido por voz ligado
+  // E fala de verdade confirmada (energia sustentada, ver decoder abaixo);
+  // ruido/clique/tecla nao mexe no volume. E o watchdog garante a volta.
+  session.capturasAtivas = (session.capturasAtivas || 0) + 1;
+  let energiaFalaMs = 0;
+  const abaixarSeFala = () => {
+    // v92: sem o extra 'Abaixar musica quando falar' ligado no Menu,
+    // NUNCA abaixa — nem com pedido por voz ligado e fala de verdade.
+    let abaixarLigado = false;
+    try { abaixarLigado = typeof extraLigado === 'function' && extraLigado('abaixarVoz'); } catch (_) {}
+    if (!abaixarLigado || !session.pedidoVoz || session.abaixandoVoz || !ehFalaDeVerdade(energiaFalaMs)) return;
+    session.abaixandoVoz = true;
+    vozLog('ABAIXOU pedido-voz: fala de verdade de ' + userId);
+    aplicarVolume(session);
+    if (session.timerRestaurarVoz) clearTimeout(session.timerRestaurarVoz);
+    session.timerRestaurarVoz = setTimeout(() => {
+      // Watchdog: mesmo se a captura travar, o volume volta sozinho.
+      session.abaixandoVoz = false; aplicarVolume(session);
+    }, 7000);
+    if (session.timerRestaurarVoz.unref) session.timerRestaurarVoz.unref();
+  };
+  let opus = null; let decoder = null;
   try {
     const prism = require('prism-media'); // ja vem no instalador
-    const opus = session.connection.receiver.subscribe(userId, {
-      end: { behavior: EndBehaviorType.AfterSilence, duration: 1200 },
+    opus = session.connection.receiver.subscribe(userId, {
+      end: { behavior: EndBehaviorType.AfterSilence, duration: 600 }, // v113: 900ms de silencio era espera pura no comando; janela de chamada (15s) cobre fala picotada do dono
     });
-    const decoder = new prism.opus.Decoder({ rate: 48000, channels: 2, frameSize: 960 });
+    decoder = new prism.opus.Decoder({ rate: 48000, channels: 2, frameSize: 960 });
     const pedacos = [];
     let total = 0;
+    let ultimoDado = Date.now();
+    const inicio = Date.now();
     const MAX_PCM = 48000 * 2 * 2 * 12; // 12s no maximo
     await new Promise((resolve) => {
-      const timer = setTimeout(resolve, 15000);
+      let acabou = false;
+      const fim = () => { if (!acabou) { acabou = true; clearInterval(vigia); resolve(); } };
+      const vigia = setInterval(() => {
+        // Fala acabou (sem audio novo) ou teto de tempo: encerra a
+        // captura mesmo se o stream nao fechar sozinho (musica vazando
+        // no microfone mantinha o stream aberto pra sempre).
+        if (Date.now() - inicio > 12000) return fim();
+        if (total > 0 && Date.now() - ultimoDado > 1400) return fim();
+        if (total === 0 && Date.now() - inicio > 4000) return fim();
+      }, 250);
+      if (vigia.unref) vigia.unref();
       opus.pipe(decoder);
-      decoder.on('data', (d) => { if (total < MAX_PCM) { pedacos.push(d); total += d.length; } });
-      decoder.on('end', () => { clearTimeout(timer); resolve(); });
-      decoder.on('error', () => { clearTimeout(timer); resolve(); });
-      opus.on('error', () => { clearTimeout(timer); resolve(); });
+      decoder.on('data', (d) => {
+        ultimoDado = Date.now();
+        if (total < MAX_PCM) { pedacos.push(d); total += d.length; }
+        // Energia do pedaco: fala de verdade sustenta volume; ruido curto nao.
+        if (!session.abaixandoVoz && session.pedidoVoz) {
+          let soma = 0; const n = Math.floor(d.length / 2);
+          for (let i = 0; i < n; i += 4) { const v = d.readInt16LE(i * 2); soma += v * v; }
+          const rms = n ? Math.sqrt(soma / Math.ceil(n / 4)) : 0;
+          if (rms > 600) { energiaFalaMs += (n / 96000) * 1000; abaixarSeFala(); }
+        }
+      });
+      decoder.on('end', fim);
+      decoder.on('error', fim);
+      opus.on('end', fim);
+      opus.on('error', fim);
+      opus.on('close', fim);
     });
     const pcm = Buffer.concat(pedacos);
-    if (pcm.length < 48000) return; // fala curta demais: ignora
-    const texto = await transcreverFala(pcm);
-    if (!texto) return;
-    let cmd = parseComandoVoz(texto); // so age com "golem ..."
-    if (!cmd && /\b(golem|golan|golin|gollen|go lem|goli)\b/i.test(normalizarFala(texto))) {
-      cmd = await interpretarComandoVozIA(texto); // IA gratuita interpreta o resto
-      if (cmd) console.log('[VOZ-IA] Entendi "' + texto + '" como ' + cmd.acao);
+    if (pcm.length >= 48000) { // pelo menos ~0,25s de audio
+      estado.fila.push(pcm);
+      if (estado.fila.length > 3) estado.fila.shift(); // fica com as ultimas
+      processarFilaVoz(session, guild, userId).catch((e) =>
+        vozLog('erro fila ' + userId + ': ' + (e && e.message)));
     }
-    if (!cmd) {
-      const espera = esperandoTrecho.get(chave);
-      if (espera && Date.now() - espera < 45000) {
-        esperandoTrecho.delete(chave);
-        await procurarPorTrechoCantado(session, guild, userId, texto);
-      }
-      return;
-    }
-    await executarComandoVoz(session, guild, userId, cmd);
   } finally {
-    escutandoUsuario.delete(chave);
+    // Destruir SEMPRE: assinatura viva no receiver faz o proximo
+    // subscribe devolver o stream morto e ele nunca mais ouve a pessoa.
+    try { if (opus && decoder) opus.unpipe(decoder); } catch (_) {}
+    try { if (decoder) decoder.destroy(); } catch (_) {}
+    try { if (opus) opus.destroy(); } catch (_) {}
+    estado.capturando = false;
+    session.capturasAtivas = Math.max(0, (session.capturasAtivas || 1) - 1);
+    if (!session.capturasAtivas && session.abaixandoVoz) {
+      // Volta na hora que a fala acaba (v90; era +600ms e podia prender).
+      session.abaixandoVoz = false;
+      vozLog('VOLTOU pedido-voz: fala de ' + userId + ' acabou');
+      if (session.timerRestaurarVoz) { clearTimeout(session.timerRestaurarVoz); session.timerRestaurarVoz = null; }
+      aplicarVolume(session);
+    }
   }
+}
+// v93 (dono nao era obedecido): a transcricao rodava em paralelo por
+// pessoa e disputava CPU — a fala do Golem_Sinistro levava ate 42s e
+// saia picotada, nunca virando comando. Agora fila UNICA: uma
+// transcricao por vez, fala curta (comando) passa na frente de fala
+// longa (conversa/letra), fala longa demais nem transcreve e fala
+// velha na fila e descartada. Quem comanda e o PC principal: ouve
+// qualquer pessoa no canal, sem motor no PC de quem fala.
+const filaTranscricaoVoz = [];
+let processandoTranscricaoVoz = false;
+let transcricaoJobInicioEm = 0; // v107 vigia de autocorrecao
+let geracaoTranscricaoVoz = 0; // v107: invalida loop de transcricao preso
+const ultimaChamadaVoz = new Map(); // guild:user -> ts da ultima chamada "Golem"
+async function processarFilaVoz(session, guild, userId) {
+  const chave = guild.id + ':' + userId;
+  const estado = estadoFilaVoz(chave);
+  while (estado.fila.length) {
+    filaTranscricaoVoz.push({ session, guild, userId, pcm: estado.fila.shift(), criadoEm: Date.now() });
+  }
+  if (processandoTranscricaoVoz) return;
+  processandoTranscricaoVoz = true;
+  const geracaoVoz = geracaoTranscricaoVoz; // v107
+  try {
+    while (filaTranscricaoVoz.length) {
+      // v99: comando curto na frente; conversa longa vai pro fim da fila
+      filaTranscricaoVoz.sort((a, b) =>
+        ((a.pcm.length > 48000 * 4 * 4.5 ? 1 : 0) - (b.pcm.length > 48000 * 4 * 4.5 ? 1 : 0)) ||
+        (a.pcm.length - b.pcm.length));
+      if (geracaoVoz !== geracaoTranscricaoVoz) return; // v107 loop preso invalidado
+      const job = filaTranscricaoVoz.shift();
+      transcricaoJobInicioEm = Date.now(); // v107
+      const { session, guild, userId } = job;
+      const chave = guild.id + ':' + userId;
+      const estado = estadoFilaVoz(chave);
+      const pcm = job.pcm;
+      const duracaoNum = pcm.length / (48000 * 4);
+      const esperando = esperandoTrecho.get(chave);
+      if (Date.now() - job.criadoEm > (duracaoNum > 4.5 ? 12000 : 25000)) {
+        vozLog(userId + ' fala velha na fila descartada (' + duracaoNum.toFixed(1) + 's)');
+        continue;
+      }
+      // v99: fala longa nao e mais jogada fora inteira (o comando do
+      // dono vinha no comeco dela): transcreve os primeiros 7s.
+      let pcmTranscrever = pcm;
+      if (duracaoNum > 8.5 && !(esperando && Date.now() - esperando < 45000)) {
+        pcmTranscrever = pcm.slice(0, 48000 * 4 * 7);
+        vozLog(userId + ' fala longa ' + duracaoNum.toFixed(1) + 's cortada nos primeiros 7s');
+      }
+      const t0 = Date.now();
+      // v115: fala que demora >4,5s pra transcrever (local lento pos
+      // limite da nuvem: 12,4s no log) nao segura a fila — o proximo
+      // comando anda; a transcricao abandonada termina em segundo plano.
+      const texto = await Promise.race([
+        transcreverFala(pcmTranscrever, { session, userId }).catch(() => null),
+        new Promise((r) => setTimeout(() => r('__lenta__'), 4500)),
+      ]);
+      if (texto === '__lenta__') {
+        vozLog(userId + ' transcricao lenta demais (>4,5s), fila liberada pro proximo comando');
+        continue;
+      }
+      const duracao = duracaoNum.toFixed(1);
+      if (!texto) { vozLog(userId + ' fala ' + duracao + 's sem transcricao'); continue; }
+      vozLog(userId + ' fala ' + duracao + 's ouvi: "' + texto + '" (' +
+        (Date.now() - t0) + 'ms)');
+      // Confirmacao pendente ("toco essa?") responde com sim/nao falado.
+      const pendente = [...confirmacoesVoz.entries()]
+        .find(([, c]) => c.userId === userId && c.guildId === guild.id && c.expira > Date.now());
+      const chamadaVoz = temPalavraChamada(texto);
+      const norm = chamadaVoz ? normalizarFala(chamadaVoz.resto) : normalizarFala(texto);
+      // v93: com confirmacao pendente DESTA pessoa, "sim, toca" curto
+      // confirma mesmo sem repetir "Golem" (ouvido ao vivo e ignorado).
+      const respCurta = norm.split(' ').length <= 4;
+      if (pendente && respCurta && /^(sim|confirma|confirmo|toca|toca essa|pode|pode tocar|isso|essa|quero|manda|vai)( toca| essa| pode| sim)?( s)?$/.test(norm)) {
+        confirmacoesVoz.delete(pendente[0]);
+        vozLog(userId + ' confirmou por voz: ' + pendente[1].tracks[0].title);
+        await tocarTracksVozConfirmadas(session, guild, userId, pendente[1]);
+        continue;
+      }
+      if (pendente && respCurta && /^(nao|cancela|cancelar|para|esquece|nada|errado|nao era isso)$/.test(norm)) {
+        confirmacoesVoz.delete(pendente[0]);
+        vozLog(userId + ' cancelou por voz: ' + pendente[1].tracks[0].title);
+        if (session.textChannel) enviarTemporario(session.textChannel,
+          '🎙️ Beleza, nao toquei **' + pendente[1].tracks[0].title + '**. Fala de novo o que voce quer.',
+          TEMPO_AVISO.curto).catch(() => {});
+        continue;
+      }
+      if (chamadaVoz || ehSoChamadaVoz(texto)) ultimaChamadaVoz.set(chave, Date.now());
+      let cmd = parseComandoVoz(texto); // so age com "golem ..." ativando
+      if (!cmd && !chamadaVoz && Date.now() - (ultimaChamadaVoz.get(chave) || 0) < 15000 &&
+          normalizarFala(texto).split(' ').length <= 8) {
+        // v99: pedaco seguinte de quem acabou de chamar "Golem"
+        cmd = parseComandoVoz('golem ' + texto);
+        // v102: "e..." solto na janela nao vira pedido de tocar (log ao vivo)
+        if (cmd && cmd.acao === 'tocar' && String(cmd.pedido || '').length < 3) cmd = null;
+        // v106 (log ao vivo): "Golem" sozinho e letra de uma palavra
+        // ("vazio") na janela viravam pedido de tocar e entupiam o dono
+        // de confirmacao. Na janela, tocar so com verbo ou 2+ palavras.
+        if (cmd && cmd.acao === 'tocar' &&
+            normalizarFala(texto).split(' ').filter(Boolean).length < 2) cmd = null;
+        if (cmd) vozLog(userId + ' comando na janela da chamada: "' + texto + '"');
+      }
+      if (!cmd && chamadaVoz) {
+        // v113: IA so pro resto nao entendido e com teto de 3,5s —
+        // comando simples do parser nunca espera IA.
+        cmd = await Promise.race([
+          interpretarComandoVozIA(texto).catch(() => null),
+          new Promise((r) => setTimeout(() => r(null), 3500)),
+        ]);
+        if (cmd) { cmd.veioIA = true; vozLog(userId + ' IA entendeu como ' + cmd.acao + ' pedido="' + (cmd.pedido || '') + '"'); }
+      }
+      if (!cmd) {
+        const espera = esperandoTrecho.get(chave);
+        if (espera && Date.now() - espera < 45000) {
+          esperandoTrecho.delete(chave);
+          await procurarPorTrechoCantado(session, guild, userId, texto);
+          continue;
+        }
+        // Chamou "Golem" e nao entendi: avisa no chat marcando quem
+        // falou (regra do senhor), em vez de tocar aleatorio ou calar.
+        if (chamadaVoz &&
+            Date.now() - estado.ultimoAviso > 10000 && session.textChannel) {
+          estado.ultimoAviso = Date.now();
+          vozLog(userId + ' NAO ENTENDI: "' + texto + '"');
+          enviarTemporario(session.textChannel, {
+            content: '🎙️ <@' + userId + '> nao entendi o que voce falou por voz. ' +
+              'Ouvi: "' + texto.slice(0, 120) + '". Fala de novo de outro jeito, ' +
+              'tipo "Golem, toca <musica ou banda>".',
+            allowedMentions: { users: [userId] },
+          }, TEMPO_AVISO.curto).catch(() => {});
+        }
+        continue;
+      }
+      vozLog(userId + ' comando ' + cmd.acao + (cmd.pedido ? ' pedido="' + cmd.pedido + '"' : '') +
+        ' (fim da fala -> comando em ' + (Date.now() - job.criadoEm) + 'ms)');
+      temposLog('comando-voz ' + cmd.acao + ' em ' + (Date.now() - job.criadoEm) + 'ms');
+      // v113: executar NAO segura a fila de transcricao (busca de musica
+      // nova travava o proximo comando de todo mundo).
+      executarComandoVoz(session, guild, userId, cmd, texto)
+        .catch((e) => vozLog('erro executando comando ' + cmd.acao + ': ' + (e && e.message)));
+    }
+  } finally {
+    if (geracaoVoz === geracaoTranscricaoVoz) processandoTranscricaoVoz = false;
+    transcricaoJobInicioEm = 0;
+  }
+}
+async function tocarTracksVozConfirmadas(session, guild, userId, pendente) {
+  const membro = guild.members.cache.get(userId);
+  const nome = membro ? membro.user.username : 'alguem';
+  const tracks = pendente.tracks;
+  tracks.forEach((t) => { t.pedidoPor = userId; t.pedidoPorNome = nome; });
+  registrarPedido(userId, nome, tracks);
+  const estavaParado = !session.current && !session.queue.length;
+  session.queue.push(...tracks);
+  saveQueueState(guild.id);
+  if (session.textChannel) enviarTemporario(session.textChannel,
+    '🎙️ Confirmado, **' + nome + '**: **' + tracks[0].title + '** na fila.',
+    TEMPO_AVISO.curto).catch(() => {});
+  if (estavaParado) playNext(guild.id);
+  else enviarPainelMusica(session, session.current);
+}
+// [v89-voz-core-inicio]
+// Prepara o audio 16k mono pro reconhecedor: apara silencio das pontas
+// e normaliza o volume (fala baixinha vira fala audivel; estouro cai).
+function prepararPcmVoz(pcm16) {
+  const n = Math.floor((pcm16 ? pcm16.length : 0) / 2);
+  if (!n) return { pcm: Buffer.alloc(0), rms: 0, rmsAtivo: 0, pico: 0, ganho: 1 };
+  let soma = 0; let pico = 0;
+  for (let i = 0; i < n; i++) {
+    const v = pcm16.readInt16LE(i * 2);
+    soma += v * v;
+    if (Math.abs(v) > pico) pico = Math.abs(v);
+  }
+  const rms = Math.sqrt(soma / n);
+  // v104 (dono soa bem pro senhor, mas chega fraco ao bot): o ganho era
+  // calculado sobre a fala INTEIRA (silencio e musica junto) e estourava
+  // em tanh — a transcricao virava "E ai" em fala longa. Agora mede so
+  // os trechos de fala (quadros de 20ms), filtra o ruido de fundo entre
+  // eles e levanta a voz da pessoa ate o nivel que o reconhecedor entende.
+  const QUADRO = 320; // 20ms a 16kHz
+  const quadros = [];
+  for (let q = 0; q * QUADRO < n; q++) {
+    const a = q * QUADRO, b = Math.min(n, a + QUADRO);
+    let sq = 0;
+    for (let i = a; i < b; i++) { const v = pcm16.readInt16LE(i * 2); sq += v * v; }
+    quadros.push(Math.sqrt(sq / Math.max(1, b - a)));
+  }
+  const ordenados = [...quadros].sort((a, b) => a - b);
+  const ruido = ordenados[Math.floor(ordenados.length * 0.2)] || 0;
+  const picoQuadro = ordenados[ordenados.length - 1] || 0;
+  const limiarAtivo = Math.max(8, ruido * 3, picoQuadro * 0.08);
+  let somaAtiva = 0, amostrasAtivas = 0, primeiro = -1, ultimo = -1;
+  quadros.forEach((rq, q) => {
+    if (rq >= limiarAtivo) {
+      if (primeiro < 0) primeiro = q;
+      ultimo = q;
+      somaAtiva += rq * rq * QUADRO; amostrasAtivas += QUADRO;
+    }
+  });
+  const rmsAtivo = amostrasAtivas ? Math.sqrt(somaAtiva / amostrasAtivas) : rms;
+  let ini = 0, fim = n - 1;
+  if (primeiro >= 0) {
+    ini = Math.max(0, primeiro * QUADRO - 2400); // 0,15s de respiro
+    fim = Math.min(n - 1, (ultimo + 1) * QUADRO + 2400);
+  }
+  const ganho = Math.max(1, Math.min(80, 3500 / Math.max(rmsAtivo, 1),
+    pico > 0 ? 20000 / pico : 80)); // v108: 8000/150x saturava a voz fraca do dono e o ruido junto (log 02:35-02:39: ganho 90-150x virando 'vazio'/'e a gente vai...'); alvo menor levanta sem estourar
+  const saida = Buffer.alloc((fim - ini + 1) * 2);
+  // Passa-alta suave (~75Hz): tira ronco/vento que o ganho amplificava.
+  let xAnt = 0, yAnt = 0;
+  for (let i = ini; i <= fim; i++) {
+    const bruto0 = pcm16.readInt16LE(i * 2);
+    const filtrado = 0.97 * (yAnt + bruto0 - xAnt);
+    xAnt = bruto0; yAnt = filtrado;
+    // Porta de ruido: quadro bem abaixo da fala cai pra 15% antes do
+    // ganho, pra musica/ruido entre as palavras nao virar alucinacao.
+    const rq = quadros[Math.floor(i / QUADRO)] || 0;
+    const porta = rq >= limiarAtivo * 0.6 ? 1 : 0.15;
+    const bruto = filtrado * ganho * porta;
+    const v = Math.round(Math.tanh(bruto / 28000) * 28000);
+    saida.writeInt16LE(Math.max(-32768, Math.min(32767, v)), (i - ini) * 2);
+  }
+  return { pcm: saida, rms: Math.round(rms), rmsAtivo: Math.round(rmsAtivo),
+    pico, ganho: Math.round(ganho * 10) / 10 };
+}
+// O que foi pedido tem a ver com o que a busca achou? Se nao tiver,
+// e duvida: confirma antes de tocar (nada de musica aleatoria).
+function similaridadePedido(pedido, titulo) {
+  const parar = new Set(['musica', 'official', 'audio', 'video', 'lyrics', 'letra',
+    'clipe', 'ao', 'vivo', 'live', 'hd', 'remix', 'feat', 'the', 'de', 'da', 'do']);
+  const tokens = (t) => normalizarFala(t).split(' ')
+    .filter((x) => x && !parar.has(x) && (x.length >= 3 || x === 'ac' || x === 'dc'));
+  const p = tokens(pedido);
+  const t = [...new Set(tokens(titulo))];
+  if (!p.length) return 0;
+  // v93: parecido conta (electrofunk x eletrofunk ouvido ao vivo deu
+  // semelhanca 0 e ele pediu confirmacao em vez de tocar).
+  const dobra = (x) => x.replace(/ph/g, 'f').replace(/y/g, 'i')
+    .replace(/ct/g, 't').replace(/(.)\1+/g, '$1');
+  const dist = (a, b) => {
+    const d = Array.from({ length: a.length + 1 }, (_, i) => [i]);
+    for (let j = 1; j <= b.length; j++) d[0][j] = j;
+    for (let i = 1; i <= a.length; i++) for (let j = 1; j <= b.length; j++) {
+      d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1,
+        d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    }
+    return d[a.length][b.length];
+  };
+  const casa = (x) => t.some((y) => y === x || dobra(y) === dobra(x) ||
+    (x.length >= 5 && (y.includes(x) || x.includes(y))) ||
+    (x.length >= 6 && Math.abs(x.length - y.length) <= 2 && dist(dobra(x), dobra(y)) <= 2));
+  const acertos = p.filter(casa).length;
+  return acertos / p.length;
+}
+function ehAlucinacaoVoz(texto) {
+  const t = normalizarFala(texto);
+  if (!t) return true;
+  if (/^(musica|musica tocando|som|ruido|silencio|aplausos|risos|vazio|sem fala|sem audio|nada)$/.test(t)) return true; // v108: Gemini respondia literalmente 'vazio' (instrucao antiga) e o bot aceitava como fala do dono, sem cair pro local
+  // v108: eco do prompt de vocabulario nao e fala (log: 'Golem, toca,
+  // proxima, pausa, continua, guarda essa, minha lista, volume' executou guardarEssa)
+  if (/golem toca proxima pausa continua/.test(t) || /toca proxima pausa continua guarda essa/.test(t)) return true;
+  const palavras = t.split(' ');
+  if (palavras.length >= 8) {
+    const unicas = new Set(palavras);
+    if (unicas.size <= 3) return true; // "a vela a vela a vela..." ouvido ao vivo
+  }
+  return false;
+}
+function escolherModeloWhisper(nomes) {
+  const lista = (nomes || []).filter((n) => /^ggml.*\.bin$/i.test(n));
+  const prioridade = [/base/i, /small/i, /medium/i, /tiny/i]; // v100: base residente DE VERDADE (o small orfao segurava a porta e levava 6-14s nesta CPU; o base nunca tinha rodado)
+  for (const re of prioridade) {
+    const achado = lista.find((n) => re.test(n));
+    if (achado) return achado;
+  }
+  return lista[0] || null;
+}
+function montarPromptVoz(nomesConhecidos) {
+  const base = 'Golem, toca, coloca, bota, proxima, pula, pausa, continua, para, ' +
+    'anterior, guarda essa, minha lista, volume, parecida, repete, letra, fila, surpresa, capricha'; // v99: prompt curto = transcreve rapido
+  const nomes = [...new Set((nomesConhecidos || [])
+    .map((n) => String(n || '').split(/\s+-\s+/)[0].trim())
+    .filter((n) => n.length >= 3 && n.length <= 40))].slice(0, 25);
+  return (base + (nomes.length ? ', ' + nomes.slice(0, 8).join(', ') : '')).slice(0, 320);
+}
+// [v89-voz-core-fim]
+function nomesConhecidosVoz(session, userId) {
+  const nomes = [];
+  try {
+    const reg = historicoPedidosDados.usuarios[String(userId)];
+    if (reg) {
+      for (const m of Object.values(reg.musicas || {})) nomes.push(m.titulo);
+      for (const a of Object.keys(reg.artistas || {})) nomes.push(a);
+    }
+    for (const item of itensListaPermanente(userId)) nomes.push(item.titulo);
+    if (session && session.current) nomes.push(session.current.title);
+    for (const t of ((session && session.queue) || []).slice(0, 5)) nomes.push(t.title);
+  } catch (_) {}
+  return nomes;
 }
 // Reconhecedor gratuito LOCAL no PC: 1) whisper.cpp se estiver na pasta
 // (whisper-cli.exe/main.exe + modelo ggml*.bin); 2) fala do Windows
@@ -8185,7 +9239,7 @@ function acharWhisper() {
   if (!exe) return null;
   for (const pasta of pastas) {
     try {
-      const modelo = fs.readdirSync(pasta).find((n) => /^ggml.*\.bin$/i.test(n));
+      const modelo = escolherModeloWhisper(fs.readdirSync(pasta));
       if (modelo) return { exe, modelo: path.join(pasta, modelo) };
     } catch (_) {}
   }
@@ -8199,6 +9253,31 @@ function acharWhisper() {
 const WHISPER_ZIP_URL = 'https://github.com/ggml-org/whisper.cpp/releases/download/v1.8.3/whisper-bin-x64.zip';
 const WHISPER_MODELO_URL = 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_1.bin';
 const WHISPER_MODELO_NOME = 'ggml-base-q5_1.bin';
+// v89: modelo MAIOR (small) entende portugues e nome de banda bem
+// melhor que o base. Baixa sozinho em segundo plano (190 MB, uma vez);
+// enquanto nao chega, o base continua atendendo.
+const WHISPER_MODELO_MAIOR_URL = 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin';
+const WHISPER_MODELO_MAIOR_NOME = 'ggml-small-q5_1.bin';
+let baixandoModeloMaior = false;
+let ultimaTentativaModeloMaior = 0;
+function baixarModeloMaiorEmSegundoPlano() {
+  if (process.platform !== 'win32' || baixandoModeloMaior) return;
+  const destino = path.join(__dirname, 'whisper', WHISPER_MODELO_MAIOR_NOME);
+  try { if (fs.existsSync(destino) && fs.statSync(destino).size > 100 * 1024 * 1024) return; } catch (_) {}
+  if (Date.now() - ultimaTentativaModeloMaior < 6 * 60 * 60 * 1000) return;
+  ultimaTentativaModeloMaior = Date.now();
+  baixandoModeloMaior = true;
+  (async () => {
+    try {
+      fs.mkdirSync(path.join(__dirname, 'whisper'), { recursive: true });
+      vozLog('baixando modelo de fala maior (small) em segundo plano');
+      await baixarArquivo(WHISPER_MODELO_MAIOR_URL, destino);
+      vozLog('modelo de fala maior pronto: ' + WHISPER_MODELO_MAIOR_NOME);
+    } catch (e) {
+      vozLog('modelo maior nao baixou agora: ' + e.message + ' (segue com o base)');
+    } finally { baixandoModeloMaior = false; }
+  })();
+}
 let baixandoReconhecedor = null;
 let ultimaTentativaReconhecedor = 0;
 function baixarArquivo(url, destino) {
@@ -8228,7 +9307,7 @@ function baixarArquivo(url, destino) {
 }
 async function garantirReconhecedor() {
   const pronto = acharWhisper();
-  if (pronto) return pronto;
+  if (pronto) { baixarModeloMaiorEmSegundoPlano(); return pronto; }
   if (process.platform !== 'win32') return null;
   if (baixandoReconhecedor) return baixandoReconhecedor;
   if (Date.now() - ultimaTentativaReconhecedor < 10 * 60 * 1000) return null;
@@ -8275,15 +9354,25 @@ async function garantirReconhecedor() {
 // O whisper quer audio 16 kHz mono; o Discord entrega 48 kHz stereo.
 function pcmPara16kMono(pcm) {
   const amostras = Math.floor(pcm.length / 4);
+  // v104: canais parecidos sao MISTURADOS (menos ruido); se um canal
+  // domina (voz num canal so, como a do dono as vezes chega), usa so ele
+  // pra nao cortar a fala pela metade.
+  let energiaL = 0, energiaR = 0;
+  for (let i = 0; i < amostras; i += 16) {
+    const l = pcm.readInt16LE(i * 4), r = pcm.readInt16LE(i * 4 + 2);
+    energiaL += l * l; energiaR += r * r;
+  }
+  const razao = Math.max(energiaL, energiaR) / Math.max(1, Math.min(energiaL, energiaR));
+  const desloc = razao > 2.25 ? (energiaR > energiaL ? 2 : 0) : -1; // -1 = mistura
   const saida = Buffer.alloc(Math.floor(amostras / 3) * 2);
   let j = 0;
   for (let i = 0; i + 2 < amostras; i += 3) {
     let soma = 0;
     for (let k = 0; k < 3; k++) {
-      const idx = (i + k) * 4;
-      soma += pcm.readInt16LE(idx) + pcm.readInt16LE(idx + 2);
+      if (desloc >= 0) soma += pcm.readInt16LE((i + k) * 4 + desloc);
+      else soma += (pcm.readInt16LE((i + k) * 4) + pcm.readInt16LE((i + k) * 4 + 2)) / 2;
     }
-    saida.writeInt16LE(Math.max(-32768, Math.min(32767, Math.round(soma / 6))), j);
+    saida.writeInt16LE(Math.max(-32768, Math.min(32767, Math.round(soma / 3))), j);
     j += 2;
   }
   return saida;
@@ -8299,16 +9388,315 @@ function rodarComando(cmd, args, timeoutMs) {
     proc.on('close', (code) => { clearTimeout(timer); resolve({ ok: code === 0, saida, erro }); });
   });
 }
-async function transcreverFala(pcm) {
+
+// v95 velocidade de verdade: whisper RESIDENTE (whisper-server.exe do
+// mesmo pacote gratuito). O modelo carrega UMA vez e fica na memoria;
+// antes cada fala relancava o whisper-cli e recarregava 190 MB
+// (7-42s por fala no voz.log). Se o servidor nao subir, cai pro CLI.
+const WHISPER_SERVER_PORTA = 8179;
+let whisperServerProc = null;
+let whisperServerPronto = false;
+let whisperServerTentativaEm = 0;
+function pedirWhisperServer(wavBuffer, prompt) {
+  return new Promise((resolve) => {
+    const http = require('http');
+    const fronteira = '----golem' + Date.now() + Math.floor(Math.random() * 1e6);
+    const campo = (nome, valor) => Buffer.from('--' + fronteira +
+      '\r\nContent-Disposition: form-data; name="' + nome + '"\r\n\r\n' + valor + '\r\n');
+    const corpo = Buffer.concat([
+      campo('language', 'pt'), campo('response_format', 'json'),
+      campo('prompt', prompt || ''), campo('temperature', '0'),
+      Buffer.from('--' + fronteira + '\r\nContent-Disposition: form-data; name="file"; filename="fala.wav"\r\nContent-Type: audio/wav\r\n\r\n'),
+      wavBuffer, Buffer.from('\r\n--' + fronteira + '--\r\n')]);
+    const req = http.request({ host: '127.0.0.1', port: WHISPER_SERVER_PORTA,
+      path: '/inference', method: 'POST', timeout: 14000,
+      headers: { 'Content-Type': 'multipart/form-data; boundary=' + fronteira,
+        'Content-Length': corpo.length } }, (res) => {
+      let dados = '';
+      res.on('data', (d) => { dados += d.toString(); });
+      res.on('end', () => {
+        try {
+          const j = JSON.parse(dados);
+          resolve(String(j.text || '').trim()); // '' = ouviu e nao tinha fala (nao e falha)
+        } catch (_) { resolve(dados.trim() || null); }
+      });
+    });
+    req.on('timeout', () => { req.destroy(); resolve(null); });
+    req.on('error', () => resolve(null));
+    req.end(corpo);
+  });
+}
+function sondarWhisperServer() {
+  return new Promise((resolve) => {
+    const http = require('http');
+    const req = http.request({ host: '127.0.0.1', port: WHISPER_SERVER_PORTA,
+      path: '/', method: 'GET', timeout: 1500 }, (res) => {
+      res.resume(); resolve(res.statusCode < 500);
+    });
+    req.on('timeout', () => { req.destroy(); resolve(false); });
+    req.on('error', () => resolve(false));
+    req.end();
+  });
+}
+function estadoWhisperServerPath() {
+  return path.join(__dirname, 'whisper', 'whisper-server-estado.json');
+}
+async function matarWhisperServerOrfao() {
+  // v99 (prova ao vivo): servidor antigo orfao segurava a porta com o
+  // modelo errado (242 MB na memoria = small velho) e toda versao nova
+  // adotava ele sem saber — timeout de 9s e fala perdida. Quem esta
+  // na NOSSA porta e nao e o servidor que esta versao subiu, sai.
+  try {
+    const r = await rodarComando('netstat', ['-ano', '-p', 'tcp'], 10000);
+    const linhas = String(r.saida || '').split(/\r?\n/);
+    for (const linha of linhas) {
+      if (!linha.includes(':' + WHISPER_SERVER_PORTA) || !/LISTENING/i.test(linha)) continue;
+      const pid = Number((linha.trim().split(/\s+/).pop() || ''));
+      if (pid > 0) {
+        vozLog('encerrando whisper residente orfao (pid ' + pid + ') pra subir o certo');
+        await rodarComando('taskkill', ['/PID', String(pid), '/F'], 10000);
+      }
+    }
+  } catch (_) {}
+}
+async function garantirWhisperServer(whisper) {
+  if (whisperServerPronto) return true;
+  const modeloNome = path.basename(whisper.modelo);
+  if (await sondarWhisperServer()) {
+    let estado = null;
+    try { estado = JSON.parse(fs.readFileSync(estadoWhisperServerPath(), 'utf8')); } catch (_) {}
+    if (estado && estado.modelo === modeloNome && estado.porta === WHISPER_SERVER_PORTA) {
+      whisperServerPronto = true; return true;
+    }
+    await matarWhisperServerOrfao();
+    await new Promise((r) => setTimeout(r, 600));
+  }
+  if (Date.now() - whisperServerTentativaEm < 60000) return false;
+  whisperServerTentativaEm = Date.now();
+  const exeServer = path.join(path.dirname(whisper.exe), 'whisper-server.exe');
+  if (!fs.existsSync(exeServer)) return false;
+  let threads = 4;
+  try { threads = Math.max(4, Math.min(8, require('os').cpus().length)); } catch (_) {}
+  try {
+    whisperServerProc = spawn(exeServer,
+      ['-m', whisper.modelo, '--host', '127.0.0.1', '--port',
+       String(WHISPER_SERVER_PORTA), '-t', String(threads),
+       '-bs', '1', '-bo', '1', '-nf', '-l', 'pt'],
+      { windowsHide: true, stdio: 'ignore' });
+    whisperServerProc.on('exit', () => { whisperServerPronto = false; whisperServerProc = null; });
+    if (whisperServerProc.unref) whisperServerProc.unref();
+  } catch (_) { return false; }
+  for (let i = 0; i < 40; i++) {
+    await new Promise((r) => setTimeout(r, 500));
+    if (await sondarWhisperServer()) {
+      whisperServerPronto = true;
+      try {
+        fs.writeFileSync(estadoWhisperServerPath(), JSON.stringify(
+          { pid: whisperServerProc ? whisperServerProc.pid : null,
+            modelo: modeloNome, porta: WHISPER_SERVER_PORTA, versao: VERSAO_ATUAL }));
+      } catch (_) {}
+      vozLog('whisper residente pronto (modelo ' + modeloNome + ' na memoria)');
+      return true;
+    }
+    if (!whisperServerProc) break;
+  }
+  vozLog('whisper residente nao subiu; seguindo pelo whisper-cli');
+  return false;
+}
+// v101: transcrever TUDO local nesta CPU levava 3-14s por fala e a
+// fila entupia com conversa continua (comando chegava velho ou nunca).
+// A camada gratuita do Groq (chave que o bot JA tem, sem chave nova)
+// transcreve com Whisper grande em ~1s e entende portugues muito
+// melhor. Se faltar internet/chave ou bater limite, cai pro local.
+let groqSttBloqueadoAte = 0;
+const groqModeloLimitadoAte = new Map(); // v113: modelo no 429 sai da fila por 5min
+async function transcreverGroqGratis(wavBuffer, prompt) {
+  if (!GROQ_API_KEY || Date.now() < groqSttBloqueadoAte) return null;
+  for (const model of ['whisper-large-v3-turbo', 'whisper-large-v3']) {
+    if (Date.now() < (groqModeloLimitadoAte.get(model) || 0)) continue;
+    try {
+      const form = new FormData();
+      form.append('file', new Blob([wavBuffer], { type: 'audio/wav' }), 'fala.wav');
+      form.append('model', model);
+      form.append('language', 'pt');
+      form.append('temperature', '0');
+      form.append('response_format', 'json');
+      if (prompt) form.append('prompt', prompt);
+      const resp = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer ' + GROQ_API_KEY },
+        body: form,
+        signal: AbortSignal.timeout(10000),
+      });
+      if (resp.status === 429) {
+        // v110: cota e por modelo — tenta o outro antes de desistir
+        // (antes, 429 no turbo nem tentava o large-v3 e o dono ficava
+        // sem nuvem). So bloqueia se todos limitarem.
+        groqModeloLimitadoAte.set(model, Date.now() + 5 * 60 * 1000);
+        vozLog('Groq ' + model + ' no limite gratuito; tentando o outro modelo (este pula por 5min)');
+        continue;
+      }
+      if (!resp.ok) continue;
+      const data = await resp.json().catch(() => null);
+      const texto = String((data && data.text) || '').trim();
+      return texto; // '' = ouviu e nao tinha fala
+    } catch (_) { /* tenta o outro modelo / cai pro local */ }
+  }
+  groqSttBloqueadoAte = Date.now() + 2 * 60 * 1000;
+  vozLog('Groq transcricao no limite gratuito nos dois modelos; Gemini/local assumem por 2min');
+  return null;
+}
+let geminiSttBloqueadoAte = 0;
+const geminiModeloLimitadoAte = new Map();
+async function transcreverGeminiGratis(wavBuffer, prompt) {
+  if (!GEMINI_API_KEY || Date.now() < geminiSttBloqueadoAte) return null;
+  for (const model of GEMINI_MODELS) {
+    if (Date.now() < (geminiModeloLimitadoAte.get(model) || 0)) continue;
+    try {
+      const resp = await fetch(
+        'https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_API_KEY },
+          body: JSON.stringify({ contents: [{ parts: [
+            { text: 'Transcreva este audio em portugues, exatamente o que foi falado, sem comentar nada. ' +
+              'Se nao houver fala, responda apenas SEM_FALA. Vocabulario provavel: ' + (prompt || 'Golem, toca, proxima, pausa') },
+            { inlineData: { mimeType: 'audio/wav', data: wavBuffer.toString('base64') } },
+          ] }], generationConfig: { temperature: 0 } }),
+          signal: AbortSignal.timeout(12000),
+        });
+      if (resp.status === 429) {
+        geminiModeloLimitadoAte.set(model, Date.now() + 5 * 60 * 1000);
+        vozLog('Gemini ' + model + ' no limite gratuito; tentando o outro modelo (este pula por 5min)');
+        continue;
+      }
+      if (!resp.ok) continue;
+      const data = await resp.json().catch(() => null);
+      const partes = data && data.candidates && data.candidates[0] &&
+        data.candidates[0].content && data.candidates[0].content.parts;
+      const texto = (partes || []).map((x) => x.text || '').join(' ').trim();
+      // v108: marcador de sem-fala nunca vira transcricao
+      if (/^(sem_fala|vazio|sem fala|sem audio|nada)[.!]?$/i.test(texto)) return '';
+      return texto;
+    } catch (_) { /* outro modelo / local */ }
+  }
+  geminiSttBloqueadoAte = Date.now() + 60 * 1000; // v110: nao martelar
+  return null;
+}
+// v104: nivel de voz que cada pessoa entrega ao bot (o dono soa bem
+// pro senhor, mas chega fraco aqui). Quem ja chegou fraco ganha limiar
+// menor e o nivel fica no voz.log pra provar, sem pedir nada a pessoa.
+const nivelVozPessoa = new Map(); // userId -> rmsAtivo tipico
+function transcricaoSuspeita(texto, duracaoSeg) {
+  // Fala longa virando "E ai"/"O que e?" e alucinacao do reconhecedor
+  // com audio fraco (ouvido ao vivo nas falas do dono pos-v103).
+  const t = normalizarFala(texto || '');
+  if (!t) return duracaoSeg > 2;
+  if (/^(vazio|sem fala|sem audio|nada)$/.test(t)) return true; // v108
+  if (/golem toca proxima pausa continua/.test(t)) return true; // v108 eco do prompt
+  if (/^e a gente vai( ter que| se| fazer| nao pode)?( (ir para|ver com|fazer isso|se ver))?/.test(t) && !/golem|toca|proxima|pausa/.test(t)) return true; // v108: alucinacao repetida nas falas fracas do dono
+  if (duracaoSeg > 3 && t.split(' ').length <= 3 &&
+      /^(e ai|o que e|que|obrigado|ta|aham|uhum|e|a mais|station 2)$/.test(t)) return true;
+  return false;
+}
+async function transcreverFala(pcm, contexto) {
   const wavPath = path.join(__dirname, 'voz-temp-' + Date.now() + '-' +
     Math.floor(Math.random() * 1e6) + '.wav');
   try {
-    fs.writeFileSync(wavPath, montarWav(pcmPara16kMono(pcm), 16000, 1));
+    const preparado = prepararPcmVoz(pcmPara16kMono(pcm));
+    const quemFala = contexto && contexto.userId;
+    const tipico = quemFala ? nivelVozPessoa.get(quemFala) : null;
+    const limiarFraco = tipico && tipico < 60 ? 6 : 12;
+    if (preparado.rmsAtivo < limiarFraco) { vozLog('fala fraca demais (rmsAtivo ' + preparado.rmsAtivo + ' de ' + quemFala + '), ignorando'); return null; }
+    if (quemFala && preparado.rmsAtivo > 0) {
+      nivelVozPessoa.set(quemFala, tipico
+        ? Math.round(tipico * 0.7 + preparado.rmsAtivo * 0.3)
+        : preparado.rmsAtivo);
+    }
+    vozLog('nivel ' + quemFala + ' rmsAtivo=' + preparado.rmsAtivo +
+      ' pico=' + preparado.pico + ' ganho=' + preparado.ganho + 'x');
+    fs.writeFileSync(wavPath, montarWav(preparado.pcm, 16000, 1));
+    const promptGroq = preparado.rmsAtivo < 150
+      ? 'Golem, toca, proxima, pausa, continua, guarda essa, minha lista, volume'
+      : montarPromptVoz(nomesConhecidosVoz(
+        contexto && contexto.session, contexto && contexto.userId));
+    // v103 economia do gratuito: so fala curta (comando) vai pra nuvem;
+    // conversa longa fica no local e nao queima a cota de ninguem.
+    const duracaoPreparada = preparado.pcm.length / 32000;
+    // v111 economia da cota gratuita (log ao vivo: os dois modelos do
+    // Groq limitaram em ~40s transcrevendo todo fragmento de conversa,
+    // inclusive 0,5s de ruido fraco): fragmento curtissimo E fraco nao
+    // queima cota nem fila; comando de verdade e mais longo ou mais
+    // forte. Conversa longa (>6s) tambem nao vai pra nuvem.
+    if (duracaoPreparada < 0.9 && preparado.rmsAtivo < 60) {
+      vozLog('fragmento curto fraco ignorado sem queimar cota (' + duracaoPreparada.toFixed(1) + 's rmsAtivo=' + preparado.rmsAtivo + ')');
+      return null;
+    }
+    if (duracaoPreparada > 6) {
+      vozLog('conversa longa (' + duracaoPreparada.toFixed(1) + 's) ignorada sem queimar cota/fila');
+      return null;
+    }
+    let textoGroq = null;
+    if (duracaoPreparada <= 6) {
+      textoGroq = await transcreverGroqGratis(fs.readFileSync(wavPath), promptGroq);
+      if (textoGroq === null || transcricaoSuspeita(textoGroq, duracaoPreparada)) {
+        const textoGemini = await transcreverGeminiGratis(fs.readFileSync(wavPath), promptGroq);
+        if (textoGemini !== null &&
+            (!transcricaoSuspeita(textoGemini, duracaoPreparada) || textoGroq === null)) {
+          if (textoGroq !== null) vozLog('nuvem devolveu "' + textoGroq.slice(0, 40) +
+            '" em fala de ' + duracaoPreparada.toFixed(1) + 's; Gemini refez: "' +
+            textoGemini.slice(0, 60) + '"');
+          textoGroq = textoGemini;
+        }
+      }
+      // Os dois suspeitos: cai pro local em vez de aceitar "E ai".
+      if (textoGroq !== null && transcricaoSuspeita(textoGroq, duracaoPreparada)) {
+        vozLog('transcricao suspeita da nuvem ("' + textoGroq.slice(0, 40) +
+          '"); tentando o reconhecedor local');
+        textoGroq = null;
+      }
+    }
+    if (textoGroq !== null) {
+      const limpoGroq = textoGroq.replace(/\[[^\]]*\]/g, ' ').trim();
+      // v108: nuvem devolveu marcador/alucinacao ('vazio', eco do
+      // prompt): NAO aceita nem encerra — cai pro reconhecedor local,
+      // que era o caminho que faltava pro dono ser ouvido.
+      if (limpoGroq && !ehAlucinacaoVoz(limpoGroq)) return limpoGroq;
+      if (limpoGroq) vozLog('nuvem devolveu alucinacao ("' + limpoGroq.slice(0, 60) + '"); tentando o reconhecedor local');
+      // v110: fala LONGA fraca/suspeita no local levava 7-13s e
+      // entupia a fila (fala do dono descartada como velha no log).
+      // Comando e curto: longo suspeito descarta, curto vai pro local.
+      if (duracaoPreparada > 5) {
+        vozLog('fala longa suspeita (' + duracaoPreparada.toFixed(1) + 's) descartada sem travar a fila');
+        return null;
+      }
+    }
     const whisper = await garantirReconhecedor();
     if (whisper) {
+      const prompt = montarPromptVoz(nomesConhecidosVoz(
+        contexto && contexto.session, contexto && contexto.userId));
+      // v93 velocidade: greedy (bs/bo 1, era 5/5 e levava 10-42s por
+      // fala), todas as threads da CPU e sem fallback de temperatura.
+      // Residente primeiro: poucos segundos. CLI so de reserva.
+      if (await garantirWhisperServer(whisper)) {
+        const textoServer = await pedirWhisperServer(fs.readFileSync(wavPath), prompt);
+        if (textoServer !== null) {
+          // Respondeu: vazio e "sem fala", nao cai pro CLI lento (v96).
+          const limpo = textoServer.replace(/\[[^\]]*\]/g, ' ').trim();
+          if (ehAlucinacaoVoz(limpo)) { vozLog('transcricao descartada (alucinacao): "' + limpo.slice(0, 80) + '"'); return null; }
+          return limpo || null;
+        }
+        // v97: residente demorou/falhou nesta fala: nao dobra o tempo
+        // caindo pro CLI; a proxima fala sonda o residente de novo.
+        whisperServerPronto = false;
+        vozLog('whisper residente nao respondeu nesta fala; sem CLI pra nao dobrar o tempo');
+        return null;
+      }
+      let threads = 4;
+      try { threads = Math.max(4, Math.min(8, require('os').cpus().length)); } catch (_) {}
       const r = await rodarComando(whisper.exe,
         ['-m', whisper.modelo, '-f', wavPath, '-l', 'pt', '-nt', '-np',
-         '--prompt', 'Golem, tocar, coloca, proxima, pula, pausa, continua, para, anterior, guarda essa, minha lista, preferida, da preferencia, volume, parecida, embaralha, repete, letra, historico, ranking, fila, automatico, surpresa, de novo, essa nao, ajuda, animar, relaxar, daqui a pouco, karaoke, duelo, so rock, alarme, resumo da noite, aniversariante, dedica, quem ta ouvindo, silencio, volta, enquete, sorteia, avisa a galera, raid, contagem, adivinha, batalha, musica do dia, clipa, placar da live, radio'], 60000);
+         '-bs', '1', '-bo', '1', '-nf', '-t', String(threads),
+         '--prompt', prompt], 60000);
       const texto = String(r.saida || '').replace(/\[[^\]]*\]/g, ' ').trim();
       if (texto) return texto;
       console.error('[VOZ] whisper nao transcreveu:', String(r.erro || '').slice(0, 300));
@@ -8356,8 +9744,11 @@ async function interpretarComandoVozIA(texto) {
     'A pessoa falou: "' + String(texto || '').slice(0, 300) + '". ' +
     'Responda SOMENTE um JSON {"acao":"...","pedido":"...","valor":numero,"direcao":1,"mutado":true,"modo":"musica","ligado":true,"segundos":10} com os campos que fizerem sentido. ' +
     'Acoes possiveis: ' + ACOES_VOZ_IA.join(', ') + '. ' +
-    'tocar/preferenciaMusica levam "pedido" com artista/musica. volume leva "valor" 0-400. ' +
-    'Se nao for comando de musica, responda {"acao":"nenhuma"}.';
+    'tocar/preferenciaMusica/dedicar/musicaFilme/maratona levam "pedido" com artista/musica EXATAMENTE como a pessoa falou, nunca invente nem troque o nome. ' +
+    'volume leva "valor" 0-400. tirarNumero/tocarNumero levam "numero". ' +
+    'guardarEssa = guardar a musica tocando na lista de quem falou (ex: "adiciona essa minha lista"). ' +
+    'Entenda a intencao mesmo com frase torta, gíria ou erro de transcricao. ' +
+    'Se nao der pra saber o que a pessoa quer, responda {"acao":"nenhuma"} — nunca chute uma musica.';
   try {
     if (GROQ_API_KEY) {
       for (const model of GROQ_MODELS) {
@@ -8366,6 +9757,7 @@ async function interpretarComandoVozIA(texto) {
           headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + GROQ_API_KEY },
           body: JSON.stringify({ model, temperature: 0, max_tokens: 200,
             messages: [{ role: 'user', content: prompt }] }),
+          signal: AbortSignal.timeout(8000),
         }).catch(() => null);
         if (!resp || !resp.ok) continue;
         const data = await resp.json().catch(() => null);
@@ -8381,6 +9773,7 @@ async function interpretarComandoVozIA(texto) {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_API_KEY },
             body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] }),
+            signal: AbortSignal.timeout(8000),
           }).catch(() => null);
         if (!resp || !resp.ok) continue;
         const data = await resp.json().catch(() => null);
@@ -9575,7 +10968,7 @@ async function executarExtrasVoz(session, guild, userId, nome, chefe, donoMusica
       const modo = cmd.modo || 'festa';
       if (cmd.ligado === false) {
         if (session.modoSala === modo) session.modoSala = null;
-        if (modo === 'live') session.modoLive = false;
+        if (modo === 'live') { session.modoLive = false; restaurarVolumeCheio(session); }
         avisar('🎉 Modo **' + modo + '** desligado, **' + nome + '**.');
         return true;
       }
@@ -9799,7 +11192,7 @@ function payloadExtrasToggles() {
   const linhas = [];
   for (let i = 0; i < chaves.length; i += 25) {
     linhas.push(new ActionRowBuilder().addComponents(
-      new StringSelectMenuBuilder().setCustomId(i === 0 ? 'mus_extras' : 'mus_extras2')
+      new StringSelectMenuBuilder().setCustomId(i === 0 ? 'mus_extras' : 'mus_extras' + (i / 25 + 1))
         .setPlaceholder('Extras ' + (i + 1) + '–' + Math.min(i + 25, chaves.length) + ' — ligar/desligar')
         .addOptions(chaves.slice(i, i + 25).map(opcao))));
   }
@@ -9808,7 +11201,7 @@ function payloadExtrasToggles() {
 }
 
 
-async function executarComandoVoz(session, guild, userId, cmd) {
+async function executarComandoVoz(session, guild, userId, cmd, textoOuvido) {
   const membro = guild.members.cache.get(userId);
   const nome = membro ? membro.user.username : 'alguem';
   const chefe = ehChefe({ guild, author: membro ? membro.user : { id: userId, username: nome }, member: membro });
@@ -9819,10 +11212,33 @@ async function executarComandoVoz(session, guild, userId, cmd) {
   };
   if (cmd.acao === 'tocar') {
     try {
-      const tracks = (await resolveTracks(cmd.pedido))
+      // v89: sem IA reinterpretando o nome (era causa de musica aleatoria)
+      const tracks = (await resolveTracks(cmd.pedido, { semIA: true }))
         .filter((t) => !musicaBloqueada(bloqueadasDados, userId, t.url));
       if (!tracks.length) {
         avisar('🚫 **' + nome + '**, essa ta na sua lista de bloqueadas ("essa nao"). Nao vou tocar pra voce.');
+        return;
+      }
+      // Em duvida (busca achou algo sem nada a ver com o pedido, ou a
+      // IA teve que adivinhar), confirma antes de tocar.
+      const semelhanca = similaridadePedido(cmd.pedido, tracks[0].title);
+      if (semelhanca === 0 || (cmd.veioIA && semelhanca < 0.5)) {
+        const token = Date.now().toString(36) + Math.floor(Math.random() * 1e6).toString(36);
+        confirmacoesVoz.set(token, { tracks, pedido: cmd.pedido, userId,
+          guildId: guild.id, expira: Date.now() + 90000 });
+        vozLog(userId + ' duvida: pedido="' + cmd.pedido + '" achou="' +
+          tracks[0].title + '" semelhanca=' + semelhanca.toFixed(2) + ' — pedindo confirmacao');
+        if (session.textChannel) {
+          enviarTemporario(session.textChannel, {
+            content: '🎙️ **' + nome + '**, ouvi: "' + String(textoOuvido || cmd.pedido).slice(0, 120) +
+              '". Achei **' + tracks[0].title + '** — e essa? Fala "Golem, sim" ou aperta:',
+            components: [new ActionRowBuilder().addComponents(
+              new ButtonBuilder().setCustomId('mus_voz_confirma:' + token)
+                .setLabel('Sim, toca essa').setEmoji('✅').setStyle(ButtonStyle.Success),
+              new ButtonBuilder().setCustomId('mus_voz_cancela:' + token)
+                .setLabel('Nao era isso').setEmoji('❌').setStyle(ButtonStyle.Danger))],
+          }, 90000).catch(() => {});
+        }
         return;
       }
       tracks.forEach((t) => { t.pedidoPor = userId; t.pedidoPorNome = nome; });
@@ -9837,7 +11253,9 @@ async function executarComandoVoz(session, guild, userId, cmd) {
       }
       session.queue.push(...tracks);
       saveQueueState(guild.id);
-      avisar('🎙️ **' + nome + '** pediu por voz: **' + tracks[0].title + '**');
+      avisar('🎙️ **' + nome + '** pediu por voz' +
+        (textoOuvido ? ' (ouvi: "' + String(textoOuvido).slice(0, 80) + '")' : '') +
+        ': **' + tracks[0].title + '**');
       if (estavaParado) playNext(guild.id);
       else enviarPainelMusica(session, session.current);
     } catch (e) { avisar('🎙️ Ouvi o pedido de **' + nome + '**, mas nao achei: ' + cmd.pedido); }
@@ -9881,7 +11299,7 @@ async function executarComandoVoz(session, guild, userId, cmd) {
       const faixa = await buscarParecida(ultima);
       if (!faixa || musicaBloqueada(bloqueadasDados, userId, faixa.url)) throw new Error('nada');
       faixa.pedidoPor = userId; faixa.pedidoPorNome = nome;
-      registrarPedido(userId, nome, tracks);
+      registrarPedido(userId, nome, [faixa]);
       const estavaParado = !session.current && !session.queue.length;
       session.queue.push(faixa);
       saveQueueState(guild.id);
@@ -9949,12 +11367,16 @@ async function executarComandoVoz(session, guild, userId, cmd) {
       '🚫 "essa nao/nao gostei/nunca mais" (pula e nunca mais toca essa pra voce)',
       '🎤 "karaoke" • ⚔️ "duelo de DJs" • 🎸 "toca so rock" (modo genero)',
       '⏰ "alarme pras 7" • 🌙 "resumo da noite" • 🎂 "toca a do aniversariante"',
-      '💌 "dedica <musica> pra <nome>" • 👂 "quem ta ouvindo?" • 🤫 "silencio" / "volta"',
+      '💌 "dedica <musica> pra <nome>" • 👂 "quem ta ouvindo?" • 🤫 "silencio" / "continua"',
       '📊 "enquete pizza ou hamburguer" • 🎁 "sorteia a galera do voz" (chefes)',
       '📣 "avisa a galera <recado>" (chefes) • 🚨 "raid chegando" (chefes)',
       '⏳ "contagem de 5 minutos" (chefes) • ❓ "adivinha a musica" (jogo c/ placar)',
       '🎸 "batalha Linkin Park contra AC/DC" • 📅 "musica do dia" • ✂️ "clipa esse momento"',
       '🏆 "placar da live" • 📻 "liga a radio" (programacao por horario, chefes)',
+      '🎮 "promocoes" • 📜 "regras" • 🏆 "ranking do servidor" • ⭐ "meu nivel" • 🟢 "quem ta online"',
+      '🧹 "limpa a fila" • 🔴 "liga o modo live" • ⏹️ "para depois dessa" • 🗑️ "tira a numero 2" • ▶️ "toca a numero 3 da fila"',
+      '🕐 "que horas sao" • 📅 "que dia e hoje" • 😂 "conta uma piada" • 🎵 "mostra o painel" • 🔊 "qual o volume"',
+      '📌 "adiciona essa minha lista" guarda a que ta tocando na sua lista',
       '🎧 "toca uma que eu vou gostar / escolhe pra mim" (DJ de verdade) • 🎬 "toca a do filme X" • 🏃 "maratona Linkin Park" • ❤️ "so as que a galera ama" • 📸 manda print da musica no #pedir-musica',
       '🎼 "qual e o meu estilo?" (perfil no privado) • 👥 "toca igual ao Ivan" • 💘 "compatibilidade com o Ivan"',
       '📻 "liga minha radio pessoal" • 🆕 "me indica uma banda nova" • 🌙 "toca igual aquela noite"',
@@ -10060,8 +11482,11 @@ async function executarComandoVoz(session, guild, userId, cmd) {
     return;
   }
   if (cmd.acao === 'volume') {
+    const antesVol = limitarVolume(session.volume);
     session.volume = limitarVolume(cmd.valor);
     session.mutado = false;
+    session.abaixandoVoz = false;
+    vozLog('volume por voz de ' + nome + ': ' + antesVol + '% -> ' + session.volume + '%');
     aplicarVolume(session);
     salvarVolume(session);
     enviarPainelMusica(session, session.current);
@@ -10165,8 +11590,15 @@ async function executarComandoVoz(session, guild, userId, cmd) {
       session.mutado = !!cmd.mutado;
       if (!session.mutado && !session.volume) session.volume = limitarVolume(session.volumeAntesMute || VOLUME_PADRAO);
     } else {
+      // v113: passo de voz CLARO (era 10 em 60% = quase nada): 25 ate
+      // 100%, 50 acima, teto 400%. Log antes->depois pra provar.
+      const antes = limitarVolume(session.volume);
+      const passo = antes < 100 ? 25 : 50;
       session.mutado = false;
-      session.volume = limitarVolume(session.volume + cmd.direcao * passoVolume(session.volume, cmd.direcao));
+      session.abaixandoVoz = false; // extra de abaixar ao falar nao interfere
+      session.volume = limitarVolume(antes + cmd.direcao * passo);
+      vozLog('volume por voz de ' + nome + ': ' + antes + '% -> ' + session.volume + '%');
+      temposLog('volume-voz ' + antes + '->' + session.volume);
     }
     aplicarVolume(session);
     salvarVolume(session);
@@ -10262,6 +11694,168 @@ async function executarComandoVoz(session, guild, userId, cmd) {
     aplicarVolume(session); salvarVolume(session);
     enviarPainelMusica(session, session.current);
     avisar('🔊 Voltei o volume pra **' + session.volume + '%**, **' + nome + '**.');
+    return;
+  }
+  // Cobertura total v89: servidor, assistente e fila por numero
+  if (cmd.acao === 'promocoesVoz') {
+    const texto = await buildPromoMessage().catch(() => null);
+    avisar(texto ? texto.slice(0, 1900)
+      : '🎮 **' + nome + '**, nao achei promocao boa agora. Tenta de novo daqui a pouco.');
+    return;
+  }
+  if (cmd.acao === 'regrasVoz') {
+    avisar('📜 **Regras do servidor**, **' + nome + '**:\n' + REGRAS_SERVIDOR.join('\n'));
+    return;
+  }
+  if (cmd.acao === 'rankingServidor') {
+    const lista = Object.entries(xpDados).sort((a, b) => b[1].xp - a[1].xp).slice(0, 10);
+    avisar(lista.length
+      ? '🏆 **Ranking do servidor**:\n' + lista.map(([, d], i) =>
+          '`' + (i + 1) + '.` **' + d.nome + '** — nivel ' + nivelDe(d.xp) + ' (' + d.xp + ' XP)').join('\n')
+      : '🏆 Ainda ninguem tem XP, **' + nome + '**. Conversa no servidor que sobe.');
+    return;
+  }
+  if (cmd.acao === 'meuNivel') {
+    const meu = xpDados[userId];
+    avisar(meu
+      ? '⭐ **' + nome + '**, voce ta no **nivel ' + nivelDe(meu.xp) + '** com **' + meu.xp + ' XP**.'
+      : '⭐ **' + nome + '**, voce ainda nao tem XP. Conversa no servidor que comeca a subir.');
+    return;
+  }
+  if (cmd.acao === 'quemOnline') {
+    const online = guild.members.cache.filter((m) => !m.user.bot &&
+      m.presence && m.presence.status !== 'offline').size;
+    avisar('🟢 **' + nome + '**, tem **' + online + '** pessoa(s) online no servidor agora.');
+    return;
+  }
+  if (cmd.acao === 'convitesVoz') {
+    avisar('📨 **' + nome + '**, seus convites e recompensas tao no canal de anuncios, ' +
+      'no painel de convites — la tem o botao "Meus convites".');
+    return;
+  }
+  if (cmd.acao === 'limparFila') {
+    if (!chefe && session.queue.some((t) => t.pedidoPor && t.pedidoPor !== userId)) {
+      avisar('🧹 **' + nome + '**, limpar a fila inteira com pedido dos outros e so chefe. ' +
+        'Posso tirar as suas: fala "Golem, tira a numero X".');
+      return;
+    }
+    const qtd = session.queue.length;
+    session.queue = [];
+    saveQueueState(guild.id);
+    enviarPainelMusica(session, session.current);
+    avisar('🧹 Fila limpa, **' + nome + '**: tirei **' + qtd + '** musica(s). A atual continua.');
+    return;
+  }
+  if (cmd.acao === 'modoLiveVoz') {
+    session.modoLive = cmd.ligado !== false;
+    salvarMusicaConfig(session);
+    if (!session.modoLive) restaurarVolumeCheio(session);
+    if (session.modoLive) garantirEscuta(session, guild).catch(() => {});
+    enviarPainelMusica(session, session.current);
+    avisar('🔴 Modo live **' + (session.modoLive ? 'LIGADO' : 'DESLIGADO') +
+      '**, pedido por voz de **' + nome + '**.' +
+      (session.modoLive ? ' A musica abaixa quando o dono falar.' : ''));
+    return;
+  }
+  if (cmd.acao === 'pararDepois') {
+    session.pararDepoisAtual = true;
+    avisar('⏹️ Beleza, **' + nome + '**: quando essa acabar, eu paro e nao puxo a proxima.');
+    return;
+  }
+  if (cmd.acao === 'tirarNumero' || cmd.acao === 'tocarNumero') {
+    const idx = (Number(cmd.numero) || 0) - 1;
+    const alvo = session.queue[idx];
+    if (!alvo) {
+      avisar('📜 **' + nome + '**, nao tem musica numero **' + cmd.numero +
+        '** na fila (tem ' + session.queue.length + '). Fala "Golem, mostra a fila".');
+      return;
+    }
+    if (cmd.acao === 'tirarNumero') {
+      if (!chefe && alvo.pedidoPor && alvo.pedidoPor !== userId) {
+        avisar('📜 **' + nome + '**, a numero ' + cmd.numero + ' foi pedido de **' +
+          (alvo.pedidoPorNome || 'outra pessoa') + '**. So quem pediu ou chefe tira.');
+        return;
+      }
+      session.queue.splice(idx, 1);
+      saveQueueState(guild.id);
+      enviarPainelMusica(session, session.current);
+      avisar('🗑️ Tirei a numero ' + cmd.numero + ' da fila, **' + nome + '**: **' + alvo.title + '**');
+    } else {
+      session.queue.splice(idx, 1);
+      session.queue.unshift(alvo);
+      saveQueueState(guild.id);
+      session.trocaManual = true;
+      if (session.current) session.player.stop();
+      else playNext(guild.id);
+      avisar('▶️ Tocando a numero ' + cmd.numero + ' agora, **' + nome + '**: **' + alvo.title + '**');
+    }
+    return;
+  }
+  if (cmd.acao === 'horaAgora') {
+    const agora = new Date().toLocaleTimeString('pt-BR',
+      { hour: '2-digit', minute: '2-digit', timeZone: 'America/Sao_Paulo' });
+    avisar('🕐 **' + nome + '**, agora sao **' + agora + '** (horario de Brasilia).');
+    return;
+  }
+  if (cmd.acao === 'dataHoje') {
+    const hoje = new Date().toLocaleDateString('pt-BR',
+      { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric', timeZone: 'America/Sao_Paulo' });
+    avisar('📅 **' + nome + '**, hoje e **' + hoje + '**.');
+    return;
+  }
+  if (cmd.acao === 'piadaVoz') {
+    const piadas = [
+      'Por que o livro de matematica se suicidou? Porque tinha muitos problemas.',
+      'O que o pato falou pra pata? Vem qua.',
+      'Por que a vaca foi pro espaco? Pra ver a via lactea.',
+      'O que o tomate foi fazer no banco? Tirar extrato.',
+      'Por que o computador foi ao medico? Tava com virus.',
+    ];
+    avisar('😂 ' + piadas[Math.floor(Math.random() * piadas.length)]);
+    return;
+  }
+  if (cmd.acao === 'quemCriou') {
+    avisar('🤖 Eu sou o **Golem**, bot do Servidor de Live, criado por **Pedrão_PH**. ' +
+      'Fala "Golem, ajuda" que eu mostro tudo que entendo por voz.');
+    return;
+  }
+  if (cmd.acao === 'painelVoz') {
+    enviarPainelMusica(session, session.current, { novaMusica: true });
+    avisar('🎵 Painel atualizado ai embaixo, **' + nome + '**.');
+    return;
+  }
+  if (cmd.acao === 'quemPediuEssa') {
+    avisar(session.current
+      ? '🎵 Essa (**' + session.current.title + '**) foi pedido de **' +
+        (session.current.pedidoPorNome || (session.current.automatica ? 'Automatico' : 'Golem')) + '**.'
+      : '🎵 Nao ta tocando nada agora, **' + nome + '**.');
+    return;
+  }
+  if (cmd.acao === 'volumeAtual') {
+    avisar('🔊 Volume agora: **' + (session.mutado ? 'mutado' : (session.volume || 100) + '%') +
+      '**, **' + nome + '**. Fala "Golem, volume 150" pra mudar.');
+    return;
+  }
+  if (cmd.acao === 'obrigadoVoz') {
+    avisar('🤖 De nada, **' + nome + '**. Precisando, e so falar "Golem, ...".');
+    return;
+  }
+  if (cmd.acao === 'saudacaoVoz') {
+    avisar('🤖 Fala, **' + nome + '**! Pede ai: "Golem, toca ..." ou "Golem, ajuda".');
+    return;
+  }
+  if (cmd.acao === 'duoVoz') {
+    avisar('🎮 **' + nome + '**, pra montar duo escreve `duo <jogo>` no chat que eu chamo a galera.');
+    return;
+  }
+  if (cmd.acao === 'tirarDaLista') {
+    if (!session.current) { avisar('📌 Nao ta tocando nada pra tirar da lista, **' + nome + '**.'); return; }
+    const rem = removerItemLista(listaPermanenteDados, userId,
+      idItemLista(session.current.url), Date.now());
+    if (rem.ok) { listaPermanenteDados = rem.dados; persistirListaPermanente(); }
+    avisar(rem.ok
+      ? '📌 Tirei **' + session.current.title + '** da sua lista, **' + nome + '**.'
+      : '📌 **' + session.current.title + '** nao tava na sua lista, **' + nome + '**.');
     return;
   }
   if (await executarExtrasVoz(session, guild, userId, nome, chefe, donoMusica, cmd, avisar)) return;
@@ -10552,64 +12146,116 @@ function detalheErroPainel(e) {
   try { if (e.rawError && e.rawError.errors) extra = ' ' + JSON.stringify(e.rawError.errors).slice(0, 400); } catch (_) {}
   return (e.code || '') + ' ' + (e.message || e) + extra;
 }
+function painelLog(linha) {
+  try {
+    const arq = path.join(__dirname, 'painel.log');
+    try {
+      if (fs.existsSync(arq) && fs.statSync(arq).size > 1024 * 1024) {
+        fs.renameSync(arq, path.join(__dirname, 'painel-velho.log'));
+      }
+    } catch (_) {}
+    fs.appendFileSync(arq, '[' + new Date().toISOString() + '] ' +
+      String(linha).replace(/\s+/g, ' ').slice(0, 500) + '\n');
+  } catch (_) {}
+}
 function enviarPainelMusica(session, track, opcoes) {
   if (!session || !session.textChannel) return Promise.resolve(null);
-  // CORRECAO v88 (painel nao atualizava nome/foto): antes cada chamada
-  // entrava numa fila serial capturando a musica DAQUELE momento; as
-  // edicoes de progresso (20s) ficavam na frente da troca de musica e o
-  // painel mostrava a musica velha. Agora coalesce: no maximo UMA
-  // atualizacao pendente, sempre com a musica ATUAL da sessao na hora de
-  // executar, e troca de musica fura a fila de progresso.
+  // v89 (painel AINDA mostrava outra musica na tela do senhor, sem erro
+  // nenhum no log): a edicao ia parar numa mensagem adotada antiga
+  // enquanto outro painel ficava visivel no canal. Agora, trocou a
+  // musica = painel NOVO na frente, TODOS os outros paineis do canal
+  // apagados, e cada passo registrado em painel.log com nome+id.
+  const urlAlvo = (track || session.current || {}).url || null;
   const novaMusica = !!(opcoes && opcoes.novaMusica) ||
-    painelPrecisaTrocar(session.painelTrackUrl, (track || session.current || {}).url);
-  session.painelPendente = { novaMusica: novaMusica || !!(session.painelPendente && session.painelPendente.novaMusica) };
+    painelPrecisaTrocar(session.painelTrackUrl, urlAlvo);
+  session.painelPendente = {
+    novaMusica: novaMusica || !!(session.painelPendente && session.painelPendente.novaMusica),
+  };
   if (session.painelRodando) return session.painelFila || Promise.resolve(null);
   session.painelRodando = true;
+  session.painelInicioEm = Date.now(); // v107 vigia de autocorrecao
   session.painelFila = (async () => {
     try {
-      while (session.painelPendente) {
+      while (true) {
         const pendente = session.painelPendente;
+        if (!pendente) { session.painelRodando = false; break; }
         session.painelPendente = null;
-        const atual = session.current || null; // sempre a de agora, nunca a capturada
+        const atual = session.current || null; // sempre a de agora
         await atualizarPainelMusica(session, atual, { novaMusica: pendente.novaMusica });
         session.painelTrackUrl = atual ? atual.url : null;
       }
-    } catch (e) { console.error('[PAINEL]', detalheErroPainel(e)); }
-    finally { session.painelRodando = false; }
+    } catch (e) {
+      session.painelRodando = false;
+      painelLog('ERRO ' + detalheErroPainel(e));
+      console.error('[PAINEL]', detalheErroPainel(e));
+    }
     return session.painelMsg || null;
   })();
   return session.painelFila;
 }
+async function limparPaineisAntigos(canal, manterId) {
+  // Apaga qualquer outro painel nas ultimas 50 mensagens: um so, o novo.
+  let apagados = 0;
+  try {
+    const msgs = await canal.messages.fetch({ limit: 50 }).catch(() => null);
+    if (!msgs) return 0;
+    for (const m of msgs.values()) {
+      if (m.id === manterId) continue;
+      if (m.type === 6 && m.author && client.user && m.author.id === client.user.id) {
+        m.delete().catch(() => {}); continue;
+      }
+      if (ehMensagemPainel(m)) {
+        painelMsgIds.delete(m.id);
+        await m.delete().catch(() => {});
+        apagados++;
+      }
+    }
+  } catch (_) {}
+  return apagados;
+}
 async function atualizarPainelMusica(session, track, opcoes) {
   const canal = session.textChannel;
-  const registrar = (msg) => {
+  const registrar = (msg, acao) => {
     session.painelMsg = msg;
     session.painelMsgId = msg.id;
     session.painelChannelId = canal.id;
     painelMsgIds.add(msg.id);
-    // SEM pin: pin gera aviso/notificacao no canal e era metade do spam.
+    painelLog(acao + ' msg=' + msg.id + ' musica="' +
+      (track ? track.title : '(nenhuma)') + '"');
     return msg;
   };
+  const criarNovo = async (motivo) => {
+    let erro = null;
+    const nova = await enviarComPrioridade(canal, painelMusicaAntigo(track, session), 'silencioso')
+      .catch((e) => { erro = e; return null; });
+    if (!nova) {
+      painelLog('criar falhou (' + motivo + '): ' + detalheErroPainel(erro));
+      console.error('[PAINEL] Nao consegui criar o painel: ' + detalheErroPainel(erro));
+      return null;
+    }
+    session.painelCriadoEm = Date.now();
+    const registrado = registrar(nova, 'CRIOU (' + motivo + ')');
+    // v113: limpar antigos (fetch 50 + deletes) nao segura o painel novo
+    // nem a fila de paineis — vai em segundo plano.
+    limparPaineisAntigos(canal, nova.id).then((apagados) => {
+      if (apagados) painelLog('limpei ' + apagados + ' painel(is) antigo(s) do canal');
+    }).catch(() => {});
+    return registrado;
+  };
+
+  // Trocou a musica: painel limpo na frente, sem depender de edicao.
+  if (opcoes && opcoes.novaMusica) {
+    const nova = await criarNovo('musica nova');
+    if (nova) return nova;
+    // Se criar falhar, cai pra editar o atual abaixo (nunca sem painel).
+  }
   if (!session.painelMsg && session.painelMsgId &&
       (!session.painelChannelId || session.painelChannelId === canal.id)) {
     session.painelMsg = await canal.messages.fetch(session.painelMsgId).catch(() => null);
+    if (session.painelMsg) painelLog('adotou painel salvo msg=' + session.painelMsg.id);
   }
-  if (!session.painelMsg) {
-    // Adota o painel que ja estiver no canal e limpa duplicados/aviso de pin
-    // que o ciclo antigo espalhou (so nesta busca, nao a cada atualizacao).
-    const msgs = await canal.messages.fetch({ limit: 50 }).catch(() => null);
-    if (msgs) {
-      const paineis = [...msgs.values()].filter((m) => ehMensagemPainel(m));
-      session.painelMsg = paineis.find((m) => !painelEhV2(m)) || paineis[0] || null;
-      for (const m of msgs.values()) {
-        if (m.type === 6 && m.author && client.user && m.author.id === client.user.id) m.delete().catch(() => {});
-        else if (session.painelMsg && m.id !== session.painelMsg.id && paineis.includes(m)) {
-          painelMsgIds.delete(m.id); m.delete().catch(() => {});
-        }
-      }
-    }
-  }
-  if (session.painelMsg && session.painelMsg.channel && session.painelMsg.channel.id !== canal.id) {
+  if (session.painelMsg && session.painelMsg.channel &&
+      session.painelMsg.channel.id !== canal.id) {
     const velha = session.painelMsg;
     session.painelMsg = null;
     painelMsgIds.delete(velha.id);
@@ -10618,78 +12264,38 @@ async function atualizarPainelMusica(session, track, opcoes) {
   if (session.painelMsg) {
     painelMsgIds.add(session.painelMsg.id);
     if (painelEhV2(session.painelMsg)) {
-      // Components V2 (Overflow/Collapsible) nao renderiza os controles no
-      // cliente do senhor: painel "sumia" na tela dele. Troca UMA vez pelo
-      // painel embed+botoes que ele ja via, depois so edita no lugar.
-      if (Date.now() - (session.painelTrocaTentadaEm || 0) < 5 * 60 * 1000) return session.painelMsg;
-      session.painelTrocaTentadaEm = Date.now();
-      const nova = await enviarComPrioridade(canal, painelMusicaAntigo(track, session), 'silencioso').catch(() => null);
-      if (!nova) { console.error('[PAINEL] Troca do painel V2 falhou, mantendo o atual.'); return session.painelMsg; }
-      const velha = session.painelMsg;
-      painelMsgIds.delete(velha.id);
-      velha.delete().catch(() => {});
-      session.painelCriadoEm = Date.now();
-      return registrar(nova);
+      // Painel V2 antigo nao renderiza no cliente do senhor: troca ja,
+      // sem congelar o painel por minutos esperando.
+      const nova = await criarNovo('troca painel V2');
+      if (nova) return nova;
+      return session.painelMsg;
     }
-    // Musica nova (regra do senhor): painel novo na frente e o antigo
-    // sai, pra nunca ficarem dois. Se o novo nao sair, edita o antigo
-    // no lugar — o canal nunca fica sem painel.
-    if (opcoes && opcoes.novaMusica && Date.now() - (session.painelCriadoEm || 0) >= 2000) {
-      let erroNovo = null;
-      const nova = await enviarComPrioridade(canal, painelMusicaAntigo(track, session), 'silencioso')
-        .catch((e) => { erroNovo = e; return null; });
-      if (nova) {
-        const velha = session.painelMsg;
-        painelMsgIds.delete(velha.id);
-        velha.delete().catch(() => {});
-        session.painelCriadoEm = Date.now();
-        return registrar(nova);
-      }
-      console.error('[PAINEL] Painel novo da musica falhou (' + detalheErroPainel(erroNovo) + '), editando o atual no lugar.');
-    }
-    // v84: editar NAO aceita suppressNotifications/flags de envio — o
-    // Discord recusava a edicao e o painel antigo ficava preso (layout
-    // novo nao aparecia). Edita limpo, sem flag de envio.
     const payloadEdicao = painelMusicaAntigo(track, session);
     payloadEdicao.allowedMentions = { parse: [] };
     let erroEdicao = null;
-    const editada = await session.painelMsg
-      .edit(payloadEdicao)
+    const editada = await session.painelMsg.edit(payloadEdicao)
       .catch((e) => { erroEdicao = e; return null; });
-    if (editada) return registrar(editada);
-    let existe = null; let erroFetch = null;
-    try { existe = await canal.messages.fetch(session.painelMsg.id); } catch (e) { erroFetch = e; }
-    if (existe) {
-      console.error('[PAINEL] Edicao falhou (' + detalheErroPainel(erroEdicao) + '), trocando o painel por um novo.');
-      // Painel preso nao pode esconder o layout novo: troca UMA vez a
-      // cada 5min por um painel novo e apaga o velho.
-      if (Date.now() - (session.painelTrocaTentadaEm || 0) < 5 * 60 * 1000) return registrar(existe);
-      session.painelTrocaTentadaEm = Date.now();
-      const nova = await enviarComPrioridade(canal, painelMusicaAntigo(track, session), 'silencioso').catch(() => null);
-      if (!nova) return registrar(existe);
-      painelMsgIds.delete(existe.id);
-      existe.delete().catch(() => {});
-      session.painelCriadoEm = Date.now();
-      return registrar(nova);
-    }
-    if (!erroFetch || erroFetch.code !== 10008) return session.painelMsg; // erro de rede != sumiu
-    painelMsgIds.delete(session.painelMsg.id);
-    session.painelMsg = null;
-    session.painelMsgId = null;
+    if (editada) return registrar(editada, 'EDITOU');
+    painelLog('edicao falhou: ' + detalheErroPainel(erroEdicao) + ' — recriando');
+    const nova = await criarNovo('edicao falhou');
+    if (nova) return nova;
+    return session.painelMsg;
   }
-  // Criar de verdade: no maximo uma vez a cada 90s, pra nunca virar spam.
-  if (Date.now() - (session.painelCriadoEm || 0) < 90 * 1000) return null;
-  let erroCriar = null;
-  const nova = await enviarComPrioridade(canal, painelMusicaAntigo(track, session), 'silencioso')
-    .catch((e) => { erroCriar = e; return null; });
-  if (!nova) { console.error('[PAINEL] Nao consegui criar o painel: ' + detalheErroPainel(erroCriar)); return null; }
-  session.painelCriadoEm = Date.now();
-  return registrar(nova);
+  // Sem painel nenhum: cria (trava anti-spam so pra recriacao sem troca)
+  if (!(opcoes && opcoes.novaMusica) &&
+      Date.now() - (session.painelCriadoEm || 0) < 30000) return null;
+  return criarNovo('sem painel');
 }
-// Vigia do painel: se alguem apagar a mensagem, ela volta sozinha em ate 1min
+// Vigia do painel: progresso + conferir se o painel mostra a musica certa
 const vigiaProgresso = setInterval(() => {
   for (const session of sessions.values()) {
-    if (session.current && !session.pausado && session.painelMsg) {
+    if (!session.textChannel) continue;
+    const urlAtual = session.current ? session.current.url : null;
+    if (painelPrecisaTrocar(session.painelTrackUrl, urlAtual)) {
+      painelLog('vigia: painel mostrava outra musica, forcando troca pra "' +
+        (session.current ? session.current.title : '') + '"');
+      enviarPainelMusica(session, session.current, { novaMusica: true });
+    } else if (session.current && !session.pausado && session.painelMsg) {
       enviarPainelMusica(session, session.current);
     }
   }
@@ -10697,22 +12303,353 @@ const vigiaProgresso = setInterval(() => {
 if (vigiaProgresso.unref) vigiaProgresso.unref();
 const vigiaPainel = setInterval(() => {
   for (const session of sessions.values()) {
-    // Regra do senhor: painel sempre presente e ativo, mesmo sem musica.
     if (!session.textChannel) continue;
     if (!session.painelMsg) { enviarPainelMusica(session, session.current); continue; }
-    if (session.textChannel) {
-      session.textChannel.messages.fetch(session.painelMsg.id).catch((e) => {
-        if (!e || e.code !== 10008) return; // so recria se sumiu de verdade
-        if (Date.now() - (session.painelCriadoEm || 0) < 90 * 1000) return;
-        painelMsgIds.delete(session.painelMsg.id);
-        session.painelMsg = null;
-        session.painelMsgId = null;
-        enviarPainelMusica(session, session.current);
-      });
-    }
+    session.textChannel.messages.fetch(session.painelMsg.id).catch((e) => {
+      if (!e || e.code !== 10008) return; // so recria se sumiu de verdade
+      painelLog('painel sumiu do canal, recriando');
+      painelMsgIds.delete(session.painelMsg.id);
+      session.painelMsg = null;
+      session.painelMsgId = null;
+      session.painelTrackUrl = null;
+      enviarPainelMusica(session, session.current, { novaMusica: true });
+    });
   }
 }, 60000);
 if (vigiaPainel.unref) vigiaPainel.unref();
+
+
+// ===== v107: autocorrecao (ele se conserta sozinho, com seguranca) =====
+// Vigia interno: observa erros repetidos + saude das pecas (escuta,
+// transcricao, painel, volume, fila) e aplica SO correcao conhecida
+// da lista fechada. IA gratuita so diagnostica erro desconhecido ou
+// que insistiu; nunca reescreve codigo, nunca mexe em chave, nunca
+// publica. Liga/desliga no Menu > Extras (autocorrecao). So o PC
+// principal age (reserva nao corrige por cima).
+const autocorrecaoEstado = new Map(); // tipo -> {erros:[], tentativas:[], ultimaCorrecaoEm, ultimoAvisoEm, escaladoEm}
+let autocorrecaoUltimoDiagnosticoIA = 0;
+function autocorrecaoLog(linha) {
+  try {
+    const arq = path.join(__dirname, 'autocorrecao.log');
+    try {
+      if (fs.existsSync(arq) && fs.statSync(arq).size > 1024 * 1024) {
+        fs.renameSync(arq, path.join(__dirname, 'autocorrecao-velho.log'));
+      }
+    } catch (_) {}
+    fs.appendFileSync(arq, '[' + new Date().toISOString() + '] ' +
+      sanitizarLogAutocorrecao(linha).replace(/\s+/g, ' ') + '\n');
+  } catch (_) {}
+}
+function autocorrecaoLigada() {
+  try { return typeof extraLigado === 'function' && extraLigado('autocorrecao'); }
+  catch (_) { return false; }
+}
+function estadoAutocorrecao(tipo) {
+  let e = autocorrecaoEstado.get(tipo);
+  if (!e) {
+    e = { erros: [], tentativas: [], ultimaCorrecaoEm: 0, ultimoAvisoEm: 0, escaladoEm: 0 };
+    autocorrecaoEstado.set(tipo, e);
+  }
+  return e;
+}
+function avisarAutocorrecao(texto, tipo) {
+  const e = estadoAutocorrecao(tipo);
+  if (Date.now() - e.ultimoAvisoEm < 10 * 60 * 1000) return; // sem spam
+  e.ultimoAvisoEm = Date.now();
+  autocorrecaoLog('AVISO ' + tipo + ': ' + texto.replace(/\n/g, ' | '));
+  if (canalControle) {
+    enviarTemporario(canalControle, texto, 2 * 60 * 60 * 1000).catch(() => {});
+  }
+}
+// Aplica UMA correcao da lista fechada. Retorna true se agiu.
+async function aplicarCorrecaoSegura(correcao, motivo) {
+  let agiu = false;
+  try {
+    if (correcao === 'reiniciar-escuta') {
+      for (const session of sessions.values()) {
+        if (!session.pedidoVoz && !session.modoLive) continue;
+        const guild = session.guildRef ||
+          (session.guildId ? client.guilds.cache.get(session.guildId) : null);
+        if (!guild) continue;
+        session.escutando = false; // forca refazer a escuta
+        await garantirEscuta(session, guild).catch(() => {});
+        agiu = true;
+      }
+    } else if (correcao === 'trocar-provedor-transcricao') {
+      // Alterna a ordem: quem estava falhando descansa 2min e o outro
+      // (Gemini/local) assume; se os dois descansam, libera os dois.
+      const agora = Date.now();
+      if (agora >= groqSttBloqueadoAte) groqSttBloqueadoAte = agora + 2 * 60 * 1000;
+      else if (agora >= geminiSttBloqueadoAte) geminiSttBloqueadoAte = agora + 2 * 60 * 1000;
+      else { groqSttBloqueadoAte = 0; geminiSttBloqueadoAte = 0; }
+      whisperServerPronto = false; // proxima fala sonda o residente de novo
+      agiu = true;
+    } else if (correcao === 'encerrar-servidor-orfao') {
+      whisperServerPronto = false;
+      await matarWhisperServerOrfao();
+      const whisper = await garantirReconhecedor().catch(() => null);
+      if (whisper) await garantirWhisperServer(whisper).catch(() => false);
+      agiu = true;
+    } else if (correcao === 'recriar-painel') {
+      for (const session of sessions.values()) {
+        if (!session.textChannel) continue;
+        session.painelRodando = false;
+        session.painelPendente = null;
+        session.painelTrackUrl = null;
+        enviarPainelMusica(session, session.current, { novaMusica: true });
+        agiu = true;
+      }
+    } else if (correcao === 'limpar-fila-transcricao') {
+      // Destrava a fila: geracao nova invalida o loop preso e as falas
+      // velhas saem; fala curta recente continua e e processada.
+      geracaoTranscricaoVoz++;
+      processandoTranscricaoVoz = false;
+      const agora = Date.now();
+      for (let i = filaTranscricaoVoz.length - 1; i >= 0; i--) {
+        if (agora - filaTranscricaoVoz[i].criadoEm > 30000) filaTranscricaoVoz.splice(i, 1);
+      }
+      const proxima = filaTranscricaoVoz[0];
+      if (proxima) processarFilaVoz(proxima.session, proxima.guild, proxima.userId).catch(() => {});
+      agiu = true;
+    } else if (correcao === 'restaurar-volume') {
+      for (const session of sessions.values()) {
+        restaurarVolumeCheio(session);
+        if (session.fadeTimer) { clearInterval(session.fadeTimer); session.fadeTimer = null; }
+        session.fadeFator = 1;
+        aplicarVolume(session);
+        agiu = true;
+      }
+    } else if (correcao === 'destravar-fila-musica') {
+      for (const session of sessions.values()) {
+        if (session.advancing && Date.now() - (session.advancingDesde || 0) > 60000) {
+          session.advancing = false;
+        }
+        const estadoPlayer = session.player && session.player.state &&
+          session.player.state.status;
+        if (!session.current && session.queue.length && !session.advancing &&
+            estadoPlayer === AudioPlayerStatus.Idle) {
+          playNext(session.guildId);
+          agiu = true;
+        } else if (session.current && !session.pausado && !session.advancing &&
+            estadoPlayer === AudioPlayerStatus.Idle &&
+            Date.now() - (session.currentStart || 0) > 120000) {
+          // Tocando no papel, parado no player: avanca pra proxima.
+          session.trocaManual = true;
+          playNext(session.guildId);
+          agiu = true;
+        }
+      }
+    } else if (correcao === 'limpar-cache-busca') {
+      // v112: apagar TUDO derrubava preload/busca quentes e a troca
+      // seguinte pagava a extracao inteira de novo (05:38Z). So sai o
+      // vencido/falho; o valido continua quente e o preload reagenda.
+      try {
+        for (const [url, e] of cacheStream) {
+          if (!e || (!e.promessa && (!e.direta || Date.now() - e.ts >= CACHE_STREAM_MS))) {
+            cacheStream.delete(url);
+          }
+        }
+      } catch (_) {}
+      try {
+        if (typeof cacheBusca !== 'undefined') {
+          for (const [chave, e] of cacheBusca) {
+            if (!e || Date.now() - e.ts >= CACHE_BUSCA_MS) cacheBusca.delete(chave);
+          }
+        }
+      } catch (_) {}
+      try { for (const session of sessions.values()) agendarPreload(session); } catch (_) {}
+      agiu = true;
+    }
+  } catch (e) {
+    autocorrecaoLog('correcao ' + correcao + ' falhou (' + motivo + '): ' + (e && e.message));
+    return false;
+  }
+  if (agiu) autocorrecaoLog('CORRIGIU ' + correcao + ' (' + motivo + ')');
+  return agiu;
+}
+// IA gratuita diagnostica erro desconhecido/insistente. So escolhe da
+// lista; qualquer outra coisa e rejeitada por validarDiagnostico.
+async function diagnosticarComIA(tipo, rotulo, trechoLog) {
+  if (Date.now() - autocorrecaoUltimoDiagnosticoIA < 900000) return null;
+  autocorrecaoUltimoDiagnosticoIA = Date.now();
+  const prompt =
+    'Voce e o vigia de autocorrecao de um bot de musica do Discord. ' +
+    'Problema repetido: ' + rotulo + '. Trecho do log (sem chaves): "' +
+    sanitizarLogAutocorrecao(trechoLog) + '". ' +
+    'Responda SOMENTE um JSON {"causa":"causa provavel em portugues claro, 1 frase",' +
+    '"correcao":"uma destas: ' + Object.keys(AUTOCORRECOES).join(', ') + '",' +
+    '"precisa_codigo":true ou false}. ' +
+    'Escolha correcao diferente de "nenhuma" so se ela resolver de verdade. ' +
+    'Nunca sugira mexer em chave, publicar ou reescrever codigo.';
+  try {
+    if (GROQ_API_KEY) {
+      for (const model of GROQ_MODELS) {
+        const resp = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + GROQ_API_KEY },
+          body: JSON.stringify({ model, temperature: 0, max_tokens: 200,
+            messages: [{ role: 'user', content: prompt }] }),
+          signal: AbortSignal.timeout(8000),
+        }).catch(() => null);
+        if (!resp || !resp.ok) continue;
+        const data = await resp.json().catch(() => null);
+        const diag = validarDiagnosticoAutocorrecao(data && data.choices &&
+          data.choices[0] && data.choices[0].message && data.choices[0].message.content);
+        if (diag) return diag;
+      }
+    }
+    if (GEMINI_API_KEY) {
+      for (const model of GEMINI_MODELS) {
+        const resp = await fetch(
+          'https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_API_KEY },
+            body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] }),
+            signal: AbortSignal.timeout(8000),
+          }).catch(() => null);
+        if (!resp || !resp.ok) continue;
+        const data = await resp.json().catch(() => null);
+        const partes = data && data.candidates && data.candidates[0] &&
+          data.candidates[0].content && data.candidates[0].content.parts;
+        const diag = validarDiagnosticoAutocorrecao(
+          (partes || []).map((x) => x.text || '').join(''));
+        if (diag) return diag;
+      }
+    }
+  } catch (_) {}
+  return null;
+}
+async function tratarProblemaAutocorrecao(tipo, rotulo, correcaoConhecida, trechoLog) {
+  if (!instanciaAtiva || !autocorrecaoLigada()) return;
+  const e = estadoAutocorrecao(tipo);
+  const agora = Date.now();
+  const decisao = decidirAutocorrecao(
+    { ligado: true, tentativas: e.tentativas, ultimaCorrecaoEm: e.ultimaCorrecaoEm }, agora);
+  if (decisao === 'esperar') return;
+  if (decisao === 'escalar') {
+    if (agora - e.escaladoEm < 60 * 60 * 1000) return;
+    e.escaladoEm = agora;
+    const diag = await diagnosticarComIA(tipo, rotulo, trechoLog);
+    autocorrecaoLog('ESCALOU ' + tipo + ' (' + rotulo + ')' +
+      (diag ? ' causa IA: ' + diag.causa : ' sem diagnostico IA'));
+    avisarAutocorrecao(montarAvisoAutocorrecao({
+      versao: VERSAO_ATUAL, pc: NOME_PC, rotulo, escalou: true,
+      causa: diag ? diag.causa : '',
+    }), tipo);
+    return;
+  }
+  let correcao = correcaoConhecida;
+  let causa = '';
+  if (!correcao) {
+    const diag = await diagnosticarComIA(tipo, rotulo, trechoLog);
+    if (diag) { correcao = diag.correcao; causa = diag.causa; }
+  }
+  if (!correcao || correcao === 'nenhuma') {
+    if (agora - e.escaladoEm < 60 * 60 * 1000) return;
+    e.escaladoEm = agora;
+    autocorrecaoLog('SEM CORRECAO SEGURA ' + tipo + ' (' + rotulo + ')' +
+      (causa ? ' causa IA: ' + causa : ''));
+    avisarAutocorrecao(montarAvisoAutocorrecao({
+      versao: VERSAO_ATUAL, pc: NOME_PC, rotulo, escalou: true, causa,
+    }), tipo);
+    return;
+  }
+  e.tentativas.push(agora);
+  e.ultimaCorrecaoEm = agora;
+  const agiu = await aplicarCorrecaoSegura(correcao, rotulo);
+  if (agiu) {
+    avisarAutocorrecao(montarAvisoAutocorrecao({
+      versao: VERSAO_ATUAL, pc: NOME_PC, rotulo, correcao, causa,
+    }), tipo);
+  }
+}
+// Observador de erros: chamado de registrarErro a cada console.error.
+// So age em padrao REPETIDO (3x em 10min), nunca num erro solto.
+function autocorrecaoObservar(texto) {
+  try {
+    if (!instanciaAtiva || !autocorrecaoLigada()) return;
+    const limpo = sanitizarLogAutocorrecao(texto);
+    if (/\[AVISO-ERRO\]|autocorrecao/i.test(limpo)) return; // nao se observa
+    const classe = classificarErroAutocorrecao(limpo);
+    const tipo = classe ? classe.tipo : 'desconhecido';
+    const e = estadoAutocorrecao(tipo);
+    const agora = Date.now();
+    e.erros = e.erros.filter((ts) => agora - ts < 10 * 60 * 1000);
+    e.erros.push(agora);
+    if (e.erros.length < 3) return;
+    e.erros = [];
+    tratarProblemaAutocorrecao(tipo,
+      classe ? classe.rotulo : 'erro desconhecido se repetindo',
+      classe ? classe.correcao : null, limpo).catch(() => {});
+  } catch (_) {}
+}
+// Vigia de saude (60s): pega o que nao vira erro no log — peca travada
+// calada. Cada achado passa pela mesma decisao (cooldown/teto/aviso).
+const vigiaAutocorrecao = setInterval(() => {
+  try {
+    if (!instanciaAtiva || !autocorrecaoLigada()) return;
+    const agora = Date.now();
+    // Fila de transcricao presa: processando ha mais de 90s ou fala
+    // esperando ha mais de 60s sem ninguem processar.
+    if ((processandoTranscricaoVoz && transcricaoJobInicioEm &&
+        agora - transcricaoJobInicioEm > 90000) ||
+        (!processandoTranscricaoVoz && filaTranscricaoVoz.length &&
+        agora - filaTranscricaoVoz[0].criadoEm > 60000)) {
+      tratarProblemaAutocorrecao('fila-transcricao',
+        'fila de transcricao de voz travada', 'limpar-fila-transcricao',
+        'processando=' + processandoTranscricaoVoz + ' fila=' + filaTranscricaoVoz.length)
+        .catch(() => {});
+    }
+    for (const session of sessions.values()) {
+      // Painel rodando ha mais de 60s = travado; divergente = errado.
+      if (session.textChannel && session.painelRodando &&
+          session.painelInicioEm && agora - session.painelInicioEm > 60000) {
+        tratarProblemaAutocorrecao('painel', 'painel Tocando agora travado',
+          'recriar-painel', 'painelRodando ha ' +
+          Math.round((agora - session.painelInicioEm) / 1000) + 's').catch(() => {});
+      }
+      // Volume preso: abaixado sem captura, dono "falando" velho, fade preso.
+      const fadePreso = session.fadeFator && session.fadeFator !== 1 &&
+        !(typeof extraLigado === 'function' && extraLigado('crossfade'));
+      if ((session.abaixandoVoz && !session.capturasAtivas) ||
+          (session.donoFalando && agora - (session.donoFalandoEm || 0) > 15000) ||
+          fadePreso) {
+        tratarProblemaAutocorrecao('volume', 'volume preso/abaixando sozinho',
+          'restaurar-volume', 'abaixandoVoz=' + !!session.abaixandoVoz +
+          ' donoFalando=' + !!session.donoFalando + ' fade=' + session.fadeFator)
+          .catch(() => {});
+      }
+      // Escuta ligada no papel, morta na pratica.
+      if ((session.pedidoVoz || session.modoLive) && session.voiceChannelId) {
+        const estado = session.connection && session.connection.state &&
+          session.connection.state.status;
+        if (!session.escutando || estado !== VoiceConnectionStatus.Ready) {
+          if (!session.escutaRuimDesde) session.escutaRuimDesde = agora;
+          else if (agora - session.escutaRuimDesde > 90000) {
+            tratarProblemaAutocorrecao('escuta', 'escuta do canal de voz falhando',
+              'reiniciar-escuta', 'escutando=' + !!session.escutando +
+              ' estado=' + estado).catch(() => {});
+          }
+        } else session.escutaRuimDesde = 0;
+      }
+      // Fila de musica: advancing preso ou player parado com fila.
+      if (session.advancing && !session.advancingDesde) session.advancingDesde = agora;
+      if (!session.advancing) session.advancingDesde = 0;
+      const estadoPlayer = session.player && session.player.state &&
+        session.player.state.status;
+      if ((session.advancing && agora - (session.advancingDesde || agora) > 90000) ||
+          (!session.current && session.queue.length && !session.advancing &&
+          estadoPlayer === AudioPlayerStatus.Idle)) {
+        tratarProblemaAutocorrecao('fila-musica', 'fila/player de musica travado',
+          'destravar-fila-musica', 'advancing=' + !!session.advancing +
+          ' fila=' + session.queue.length + ' player=' + estadoPlayer).catch(() => {});
+      }
+    }
+  } catch (_) {}
+}, 60000);
+if (vigiaAutocorrecao.unref) vigiaAutocorrecao.unref();
+autocorrecaoLog('autocorrecao v' + VERSAO_ATUAL + ' carregada (liga/desliga no Menu > Extras)');
+
 
 function menuNumeros(session, numeroAtual) {
   return new ActionRowBuilder().addComponents(
@@ -10838,13 +12775,16 @@ async function tratarInteracao(interaction) {
     playNext(interaction.guild.id);
     return interaction.reply({ content: '⭐ Tocando: **' + faixa.title + '**', ephemeral: true });
   }
-  if (interaction.isStringSelectMenu() && (interaction.customId === 'mus_extras' || interaction.customId === 'mus_extras2')) {
+  if (interaction.isStringSelectMenu() && /^mus_extras\d*$/.test(interaction.customId)) {
     const chefe = ehChefe({ guild: interaction.guild, author: interaction.user, member: interaction.member });
     if (!chefe) return interaction.reply({ content: 'Extras só um chefe liga/desliga.', ephemeral: true });
     const chave = interaction.values[0];
     if (!(chave in EXTRAS_PADRAO)) return interaction.reply({ content: 'Extra desconhecido.', ephemeral: true });
     extrasDados.config[chave] = !extraLigado(chave);
     salvarExtras();
+    if (chave === 'abaixarVoz' || chave === 'crossfade') {
+      for (const sessao of sessions.values()) { try { aplicarVolume(sessao); } catch (_) {} }
+    }
     return interaction.update(payloadExtrasToggles()).catch(() => {});
   }
   if (interaction.isButton() && /^mus_(duelo|batalha|enquete):/.test(interaction.customId)) {
@@ -10919,8 +12859,7 @@ async function tratarInteracao(interaction) {
           enviarPainelMusica(session, session.current);
           return interaction.editReply({ content: '🔴 **Modo live LIGADO**: o volume abaixa sozinho quando o dono fala e volta depois.' }).catch(() => {});
         }
-        session.donoFalando = false;
-        aplicarVolume(session);
+        restaurarVolumeCheio(session);
         enviarPainelMusica(session, session.current);
         return interaction.reply({ content: '🔴 Modo live **DESLIGADO**.', ephemeral: true });
       }
@@ -11082,6 +13021,29 @@ async function tratarInteracao(interaction) {
     if (!sessao.current) playNext(dados.guildId);
     else enviarPainelMusica(sessao, sessao.current);
     return interaction.reply({ content: '▶️ Na fila pra tocar de novo: **' + dados.title + '**', ephemeral: true });
+  }
+  if (interaction.customId.startsWith('mus_voz_confirma:') ||
+      interaction.customId.startsWith('mus_voz_cancela:')) {
+    const confirma = interaction.customId.startsWith('mus_voz_confirma:');
+    const token = interaction.customId.split(':')[1];
+    const pendente = confirmacoesVoz.get(token);
+    if (!pendente || pendente.expira < Date.now()) {
+      confirmacoesVoz.delete(token);
+      return interaction.reply({ content: 'Essa confirmacao ja passou. Fala de novo: "Golem, toca ..."', ephemeral: true });
+    }
+    const chefeConf = ehChefe({ guild: interaction.guild, author: interaction.user, member: interaction.member });
+    if (pendente.userId !== interaction.user.id && !chefeConf) {
+      return interaction.reply({ content: 'Quem pediu por voz e quem confirma essa.', ephemeral: true });
+    }
+    confirmacoesVoz.delete(token);
+    if (!confirma) {
+      vozLog(interaction.user.id + ' cancelou no botao: ' + pendente.tracks[0].title);
+      return interaction.update({ content: '❌ Beleza, nao toquei **' + pendente.tracks[0].title + '**. Fala de novo o que voce quer.', components: [] }).catch(() => {});
+    }
+    const sessaoConf = sessions.get(pendente.guildId);
+    if (!sessaoConf) return interaction.reply({ content: 'O Golem nao ta numa sessao de musica agora.', ephemeral: true });
+    await tocarTracksVozConfirmadas(sessaoConf, interaction.guild, pendente.userId, pendente);
+    return interaction.update({ content: '✅ Confirmado: **' + pendente.tracks[0].title + '** na fila.', components: [] }).catch(() => {});
   }
   const session = sessions.get(interaction.guild.id);
   const chefe = ehChefe({ guild: interaction.guild, author: interaction.user, member: interaction.member });
@@ -11278,6 +13240,7 @@ async function tratarInteracao(interaction) {
         enviarPainelMusica(session, session.current);
         return interaction.editReply({ content: '🎙️ **Pedido por voz LIGADO.** Fala "Golem, toca ..." / "Golem, próxima" / "Golem, pausa" no canal de voz. O resto da conversa eu ignoro.' }).catch(() => {});
       }
+      restaurarVolumeCheio(session); // v90: desligou, volume volta na hora
       enviarPainelMusica(session, session.current);
       return interaction.reply({ content: '🎙️ Pedido por voz **DESLIGADO**.', ephemeral: true });
     }

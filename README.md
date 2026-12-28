@@ -50,21 +50,25 @@
 ---
 
 <!-- AUTO:NOVIDADES:INICIO -->
-## 🆕 Novidades da versão atual — v88
+## 🆕 Novidades da versão atual — v117
 
-> 🤖 Quem atualizou esta página foi o próprio Golem: quando uma versão nova sai, ele mesmo traz a novidade para cá. Um robô lê o `versao.json` deste repositório de hora em hora (e na hora em que sai versão nova) e reescreve esta seção. A versão de hoje é a do selo no topo.
+### ✨ O que chegou na v117 (v89–v117)
 
-### ✨ O que chegou na v88
-
-- 🎧 **DJ de verdade**: lê a **energia do canal** (animado sobe o ritmo, esfriou troca o estilo) e o **registro completo da pessoa** — todas as músicas que ela já pediu, guardado para sempre e sincronizado entre os PCs. "Toca uma que eu vou gostar", "algo do meu estilo", "escolhe pra mim", "manda uma boa aí", "o que combina comigo?" — ele escolhe no estilo dela, variando sem repetir sempre as mesmas.
-- 📸 **Pedido por foto**: manda o print da música no #pedir-musica que ele reconhece e toca. 🎬 **"Toca a do filme"** (trilha de filme/série). 🏃 **Maratona** (discografia na fila). ❤️ **"Só as que a galera ama"** (mais guardadas do servidor).
-- 🎼 **Perfil musical** ("qual é o meu estilo?" com gráfico no privado), 👥 **"toca igual a ele"**, 💘 **compatibilidade de gosto com porcentagem**, 📻 **rádio pessoal que aprende** com o registro inteiro e 🆕 **"me indica uma banda nova"** no estilo da pessoa.
-- 🌙 **Memória de sessão** ("toca igual àquela noite"), ⭐ **favoritas automáticas** (as que nunca pula), ⚔️ **duelo de gosto** (mistura duas pessoas), 🎧 **"toca para a galera que está aqui"** (gosto de todos no voz), 🎂 **aniversário musical** (primeira música que pediu) e 📈 **"o que eu ouvia ano passado?"** (evolução do gosto).
-- ✨ **"Golem, capricha"** (melhor fila com tudo que sabe da galera), 🧭 **descoberta segura** (uma nova a cada cinco conhecidas), 💌 **carta da semana** no privado, 📌 **"toca a que todo mundo guardou"**, 🎤 **sessão ao vivo** (anuncia a próxima com contagem, tipo show) e ⏳ **"volta no tempo"** (músicas da época que mais pedia).
-- 🪞 **"Golem, me conhece"** (frase do estilo da pessoa), 🏅 **título musical** pelo gosto no ranking, 🎯 **"toca a minha cara"**, 📅 **semana do gênero** misturada na fila, 👑 **"surpreende o dono"** (fila no gosto do Ivan pra abrir a live) e 💌 **recado musical** (música programada para quando a pessoa entrar no voz).
-- 🧠 **Cérebro musical por horário** (clima certo pra cada hora), 🔀 **anti-repetição inteligente** (alterna banda/época/idioma), 👀 **"lê a sala"** (clima do canal e o que vai tocar), 🎉💬🔴 **modos festa/conversa/live**, 🗂️ **arquivo vivo pesquisável** ("o que tocou ontem à noite?") e 📤 **exportar lista em arquivo** no privado.
-- 📥 **Importar lista por link de playlist**, 🧹 **"limpa minha lista"** (duplicadas/fora do ar), 📖 **fila com capítulos**, 🎸 **"só uma de cada" banda**, 🌡️ **termômetro fogo/gelo no painel**, 🌈 **clima por situação** (chorar/treinar/dirigir), ⏰ **lembrete musical no privado** e 📊 **estatística do servidor**.
-- 🔧 **Correção do painel**: ao trocar a música, o painel atualiza nome e foto na hora, um só e fixo (a fila de edições de progresso segurava a troca com a música velha).
+- 🎙️ **Pedido por voz refeito e obediente**: captura e processamento separados, fila única de transcrição — comando curto passa na frente de conversa longa, fala velha é descartada e nenhuma fala do dono fica picotada disputando com as outras. Em dúvida, ele **confirma antes de tocar** ("toco essa?") em vez de tocar música aleatória, e "sim, toca" falado confirma sem precisar repetir "Golem".
+- 👂 **Entende a fala de verdade**: reconhece a palavra de chamada mesmo com palavras coladas ou som trocado pelo reconhecedor, junta o comando falado com pausas ("Golem" num pedaço, o pedido no outro), ouve fala baixinha sem apagar e aceita nome parecido de banda/estilo (eletrofunk ouvido como electrofunk conta). "É..." solto na conversa não vira pedido de tocar.
+- 🔊 **Voz fraca levantada do jeito certo**: mede só os trechos de fala, filtra o ruído de fundo e a música entre as palavras e levanta a voz de quem chega fraco ao bot até o nível que o reconhecedor entende — fala longa não vira mais "e aí" perdido.
+- ⚡ **Transcrição muito mais rápida**: reconhecedor residente (não recarrega a cada fala), comando curto transcrito na nuvem gratuita com economia do limite (só fala curta vai para a nuvem) e sem dobrar o tempo quando um caminho demora. Pedir a mesma música de novo não espera a busca outra vez (cache), nome claro toca sem esperar a IA, a próxima já fica pré-carregada e o automático busca vários temas ao mesmo tempo.
+- 🗣️ **Cobertura total por voz**: toda função do bot por voz, do jeito que a pessoa falar, incluindo a fila por número ("toca a três", "tira a dois") e assistente do dia a dia — "que horas são", "que dia é hoje", "conta uma piada", "mostra o painel", "qual o volume", "quem pediu essa".
+- 🎯 **Só obedece chamando "Golem"**: a palavra de chamada tem que vir no começo — "próxima" solto na conversa não pula a música e falar do Golem no meio de uma frase não ativa nada.
+- 🔉 **O volume nunca abaixa sozinho**: abaixar a música para ouvir quem fala nasce **desligado** e só acontece se ligar "Abaixar música quando falar" no Menu > Extras; desligou, o volume volta na hora, e ruído ou clique não abaixa nada. O modo live só reage ao dono falando, sem oscilar a cada pausa.
+- 🖥️ **Painel sempre certo**: trocou a música, entra painel novo na frente e os antigos são apagados — um só, mostrando a música certa.
+- 🩹 **Ele se conserta sozinho (autocorreção)**: vigia interno observa os próprios erros e aplica só correções conhecidas e seguras de uma lista fechada — a IA gratuita só diagnostica e escolhe da lista, nunca reescreve o próprio código, nunca mexe em chave e nunca publica nada; se precisar de mudança de código, prepara o diagnóstico e avisa no #golem-controle. Ligável/desligável no Menu > Extras.
+- 👂 **Ouve o dono ainda melhor**: aceita mais jeitos de ouvir o nome "Golem" (inclusive "Gola, hein"), levanta a voz fraca sem saturar nem levantar o ruído junto, e marcador de sem-fala, eco do próprio vocabulário e alucinação repetida não viram mais pedido — cai para o reconhecedor local em vez de aceitar lixo ou ficar mudo.
+- 🎯 **Menos confirmação à toa**: "Golem" sozinho ou letra de uma palavra na janela de chamada não viram pedido de tocar; na janela, tocar só com verbo ou pedido de verdade.
+- ⏮️ **"Golem, volta" volta de verdade**: volta para a música anterior (pular na mão também guarda a que estava tocando no histórico); "volta 10 segundos" e "volta a tocar" continuam fazendo o que sempre fizeram.
+- 🔊 **"Aumenta a música" aumenta**: qualquer jeito de falar o volume vale, sem exigir a palavra "volume" junto, com passo claro (25 até 100%, 50 acima, teto de 400%).
+- ⚡ **Muito mais rápido para tocar**: busca de resultados em ~1s, resolução direta sem abrir processo quando a rede deixa, dois caminhos em corrida (o primeiro que entrega vence), pré-carga das duas próximas, retomada/volta de 10s sem esperar a leitura do arquivo inteiro e IPv6 morto não custa mais segundos por chamada. Comando simples nunca espera a IA, executar um pedido não segura o próximo e limpar painel antigo não segura o painel novo.
+- 🧠 **Cota gratuita economizada**: fragmento curtíssimo e fraco e conversa longa não queimam a cota da nuvem; se um modelo limitar, tenta o outro antes de desistir, e fala que demora demais para transcrever não segura a fila — o próximo comando anda.
 - ⚙️ Tudo ligável/desligável no Menu > Extras (só chefes), sem remover nada que já existia.
 <!-- AUTO:NOVIDADES:FIM -->
 
