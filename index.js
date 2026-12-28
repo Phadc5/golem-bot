@@ -105,7 +105,7 @@ const SO_NUVEM = MODO === 'nuvem';
 const SO_PC = MODO === 'pc';
 
 // ===== v67: versao, atualizacao com aviso e revezamento entre PCs =====
-const VERSAO_ATUAL = 87;
+const VERSAO_ATUAL = 88;
 // TROCAR se o repositorio mudar: manifesto publico {versao, url, notas, sha256?}
 // v83: sha256 opcional no manifesto; se vier, o codigo baixado e conferido.
 const URL_ATUALIZACAO = process.env.GOLEM_URL_ATUALIZACAO || 'https://raw.githubusercontent.com/Phadc5/golem-bot/main/versao.json';
@@ -158,6 +158,17 @@ function embedMusica(track, titulo, session) {
     linhas.push('Pedido por **' + (track.pedidoPorNome || (track.automatica ? 'Automático' : 'Golem')) + '**' +
       (seguinte ? ' • A seguir: **' + String(seguinte.title || '').slice(0, 80) + '**' : ''));
     linhas.push('Clique no ➕ para guardar esta música na sua lista');
+    if (typeof extraLigado !== 'function' || extraLigado('termometroPainel')) {
+      const pessoas = session.voiceChannelId && session.guildRef &&
+        session.guildRef.channels.cache.get(session.voiceChannelId);
+      const qtdPessoas = pessoas && pessoas.members
+        ? [...pessoas.members.values()].filter((m) => !m.user.bot).length : 0;
+      const energia = energiaCanal({ pessoasVoz: qtdPessoas,
+        tocadasRecentes: (session.historico || []).length,
+        tamanhoFila: (session.queue || []).length,
+        pedidosRecentes: (session.queue || []).length });
+      linhas.push(termometroPainel(energia.pontos, qtdPessoas));
+    }
     const extras = [];
     if (session.repeticao && session.repeticao !== 'off') extras.push('🔁 Repetir: ' + (session.repeticao === 'musica' ? 'esta música' : 'a fila'));
     if (session.modoLive) extras.push('🔴 Modo live ligado');
@@ -638,6 +649,60 @@ function persistirBloqueadas() {
   catch (e) { console.error('[BLOQUEADAS] Nao consegui salvar:', e.message); }
   if (instanciaAtiva) agendarSyncEstado();
 }
+const historicoPedidosPath = path.join(__dirname, 'historico-pedidos.json');
+let historicoPedidosDados = (() => {
+  try { return normalizarHistoricoPedidos(JSON.parse(fs.readFileSync(historicoPedidosPath, 'utf8'))); }
+  catch (_) { return normalizarHistoricoPedidos(null); }
+})();
+function persistirHistoricoPedidos() {
+  historicoPedidosDados = normalizarHistoricoPedidos(historicoPedidosDados);
+  try { fs.writeFileSync(historicoPedidosPath, JSON.stringify(historicoPedidosDados, null, 1)); }
+  catch (e) { console.error('[HISTORICO] Nao consegui salvar:', e.message); }
+  if (instanciaAtiva) agendarSyncEstado();
+}
+function registrarHistoricoFaixas(userId, nome, tracks) {
+  if (!userId || !Array.isArray(tracks) || !tracks.length) return;
+  let dados = historicoPedidosDados, mudou = false;
+  for (const t of tracks.slice(0, 50)) {
+    const r = registrarHistoricoPedido(dados, userId, nome,
+      { url: t.url, title: t.title || t.titulo }, Date.now());
+    if (r.ok) { dados = r.dados; mudou = true; }
+  }
+  if (mudou) { historicoPedidosDados = dados; persistirHistoricoPedidos(); }
+}
+// Semeia do que ja existe (lista permanente guardada) na primeira vez:
+// o registro completo comeca agora e cresce a cada pedido, pra sempre.
+if (!Object.keys(historicoPedidosDados.usuarios).length) {
+  let dados = historicoPedidosDados, semeou = false;
+  for (const [uid, lista] of Object.entries(listaPermanenteDados.usuarios || {})) {
+    for (const item of lista.itens || []) {
+      const vezes = Math.max(1, (Number(item.vezesGuardada) || 0) + (Number(item.vezesTocada) || 0));
+      for (let i = 0; i < Math.min(vezes, 20); i++) {
+        const r = registrarHistoricoPedido(dados, uid, item.guardadoPorNome || '',
+          { url: item.tocarUrl || item.url, title: item.titulo },
+          item.criadoEm || Date.now());
+        if (r.ok) { dados = r.dados; semeou = true; }
+      }
+    }
+  }
+  if (semeou) { historicoPedidosDados = dados; persistirHistoricoPedidos(); }
+}
+const sessoesPath = path.join(__dirname, 'sessoes-noites.json');
+let sessoesDados = (() => {
+  try { return normalizarSessoes(JSON.parse(fs.readFileSync(sessoesPath, 'utf8'))); }
+  catch (_) { return normalizarSessoes(null); }
+})();
+function persistirSessoes() {
+  try { fs.writeFileSync(sessoesPath, JSON.stringify(sessoesDados)); } catch (_) {}
+}
+const recadosPath = path.join(__dirname, 'recados-musicais.json');
+let recadosDados = (() => {
+  try { return normalizarRecados(JSON.parse(fs.readFileSync(recadosPath, 'utf8'))); }
+  catch (_) { return normalizarRecados(null); }
+})();
+function persistirRecados() {
+  try { fs.writeFileSync(recadosPath, JSON.stringify(recadosDados)); } catch (_) {}
+}
 function persistirListaPermanente() {
   listaPermanenteDados = normalizarDadosLista(listaPermanenteDados);
   try { salvarListaPermanenteArquivo(listaPermanenteDados); }
@@ -860,7 +925,7 @@ async function tocarListaInteira(interaction) {
   }
   if (!tracks.length) return { ok: false, texto: 'Nao consegui ler nenhuma musica da sua lista agora.' };
   tracks.forEach((t) => { t.pedidoPor = interaction.user.id; t.pedidoPorNome = interaction.user.username; });
-  registrarPedido(interaction.user.id, interaction.user.username);
+  registrarPedido(interaction.user.id, interaction.user.username, tracks);
   const chefe = ehChefe({ guild: interaction.guild, author: interaction.user, member: interaction.member });
   const podePular = !session.current || !session.current.pedidoPor ||
     session.current.pedidoPor === interaction.user.id || chefe;
@@ -1008,7 +1073,7 @@ function parseComandoVoz(texto) {
   // 1b) Extras aprovados (antes do tocar generico pra nao cair nele)
   if (tem(/\b(karaoke|carauque|caraoque|letra acompanhando|canta junto|modo karaoke)\b/))
     return { acao: 'karaoke' };
-  if (tem(/\b(duelo de djs|duelo|votacao da proxima|galera vota na proxima|vota na proxima)\b/))
+  if (tem(/\b(duelo de djs|votacao da proxima|galera vota na proxima|vota na proxima)\b/) || (tem(/\bduelo\b/) && !tem(/duelo de gosto/)))
     return { acao: 'duelo' };
   const batalha = resto.match(/\bbatalha (?:de bandas? )?(.+?) (?:contra|versus|vs|x) (.+)$/) ||
     resto.match(/\b(.+?) (?:contra|versus|vs) (.+?) batalha\b/);
@@ -1063,6 +1128,8 @@ function parseComandoVoz(texto) {
   if (versao) return { acao: 'versao', texto: /acust|unplugged/.test(versao[1]) ? 'acustica'
     : (versao[1] === 'remix' ? 'remix' : 'ao vivo') };
   const decada = resto.match(/\b(?:anos|decada de) (80|90|2000|2010|70|60)\b/);
+  if (tem(/\b(descoberta segura|descobre com seguranca|uma nova a cada cinco|nova sem assustar|descoberta leve)\b/))
+    return { acao: 'descobertaSegura' };
   if (tem(/\b(descoberta|algo novo|nunca ouvi|nao conheco|musica nova pra mim)\b/))
     return { acao: 'descoberta', texto: 'nova' };
   if (tem(/\b(so lancamentos|lancamentos|musicas novas|so novidades)\b/))
@@ -1086,11 +1153,134 @@ function parseComandoVoz(texto) {
     if (tem(/\b(desliga|desligar|para|parar|tira|sai do)\b/)) return { acao: 'modoShow', ligado: false };
     return { acao: 'modoShow', ligado: true };
   }
+  // Levas do perfil/gosto (v88): muitas variacoes.
+  if (/^(qual (e|eh) )?(o )?meu (estilo|perfil musical|gosto)|meu perfil musical|perfil musical( meu)?|o que eu (mais )?(gosto|ouco|peco)|analisa meu gosto|meu gosto musical|qual banda eu mais (peco|ouco)/.test(resto)) {
+    return { acao: 'perfilMusical' };
+  }
+  let mIgual = resto.match(/^(toca|coloca|bota|poe|quero ouvir) igual (a|ao|que nem|como) (?:o |a )?(.+)$/)
+    || resto.match(/^igual (a|ao) (?:o |a )?(.+)$/);
+  if (mIgual) return { acao: 'tocaIgualEle', pessoa: (mIgual[3] || mIgual[2] || '').trim() };
+  let mCompat = resto.match(/^(compatibilidade|compativel|combina meu gosto|meu gosto combina|quanto (eu )?combino)( de gosto)?( com)? (?:o |a )?(.+)$/);
+  if (mCompat) return { acao: 'compatibilidade', pessoa: (mCompat[5] || '').trim() };
+  if (/^(liga |ativa |comeca )?(minha )?radio pessoal|radio (so )?pra mim|radio do meu gosto/.test(resto)) {
+    return { acao: 'radioPessoal', ligado: !/desliga|para|off/.test(resto) };
+  }
+  if (/^(desliga|para) (minha )?radio pessoal/.test(resto)) return { acao: 'radioPessoal', ligado: false };
+  if (/^(me )?(indica|recomenda|sugere) (uma )?banda nova|banda nova (pra|para) mim|quero conhecer (uma )?banda|me apresenta (uma )?banda/.test(resto)) {
+    return { acao: 'bandaNova' };
+  }
+  if (/^(toca|coloca|recria|repete) igual (a )?aquela noite|igual (a )?aquela noite|aquela noite (boa|de novo)|recria (a )?noite|memoria de sessao|toca a sessao/.test(resto)) {
+    return { acao: 'memoriaSessao' };
+  }
+  if (/^(minhas )?favoritas automaticas|o que eu nunca pulo|musicas que eu nunca pulo|favoritas de verdade/.test(resto)) {
+    return { acao: 'favoritasAutomaticas' };
+  }
+  let mDueloGosto = resto.match(/^duelo de gosto( com)? (?:o |a )?(.+)$/)
+    || resto.match(/^(mistura|junta) (meu gosto|o gosto) com (?:o |a )?(.+)$/);
+  if (mDueloGosto) return { acao: 'dueloGosto', pessoa: (mDueloGosto[2] || mDueloGosto[3] || '').trim() };
+  if (/^(toca|coloca|escolhe) (para|pra) (a )?galera( que esta aqui| do voz)?|para todo mundo (aqui|no voz)|gosto de todo mundo|agrada (a )?galera/.test(resto)) {
+    return { acao: 'galeraVoz' };
+  }
+  if (/^(meu )?aniversario musical|primeira musica que (eu )?pedi|quando eu entrei (no servidor)?|minha primeira musica aqui/.test(resto)) {
+    return { acao: 'aniversarioMusical' };
+  }
+  if (/^(o )?que eu ouvia (ano passado|antes)|evolucao do meu gosto|como meu gosto mudou|meu gosto (ano passado|antes|antigamente)/.test(resto)) {
+    return { acao: 'evolucaoGosto' };
+  }
+  if (tem(/\b(capricha|caprichar|melhor fila|fila perfeita|manda o melhor|o melhor que voce tem|surpreende a galera)\b/))
+    return { acao: 'capricha' };
+  if (tem(/\b(descoberta segura|descobre com seguranca|uma nova a cada cinco|nova sem assustar|descoberta leve)\b/))
+    return { acao: 'descobertaSegura' };
+  if (tem(/\b(carta da semana|minha carta|minhas mais ouvidas da semana|resumo da minha semana|o que eu mais ouvi essa semana)\b/))
+    return { acao: 'cartaSemana' };
+  if (tem(/\b(a que todo mundo guardou|que todo mundo guardou|mais guardada da semana|a queridinha da semana|que a galera mais guardou)\b/))
+    return { acao: 'todoMundoGuardou' };
+  if (tem(/\b(sessao ao vivo|modo sessao ao vivo|anuncia a proxima|tipo show|apresenta igual show)\b/)) {
+    if (tem(/\b(desliga|desligar|para|parar|tira|sai do)\b/)) return { acao: 'sessaoAoVivo', ligado: false };
+    return { acao: 'sessaoAoVivo', ligado: true };
+  }
+  if (tem(/\b(volta no tempo|voltar no tempo|musicas da minha epoca|da epoca que eu mais pedia|igual antigamente|nostalgia)\b/))
+    return { acao: 'voltaTempo' };
+  if (tem(/\b(me conhece|voce me conhece|me descreve|descreve meu estilo|frase do meu estilo|quem sou eu musicalmente)\b/))
+    return { acao: 'meConhece' };
+  if (tem(/\b(meu titulo musical|titulo musical|meu titulo|titulo pelo gosto|qual meu titulo)\b/))
+    return { acao: 'tituloMusical' };
+  if (tem(/\b(toca a minha cara|minha cara|musica que e a minha cara|que mais combina comigo|a mais minha cara)\b/) || /^toca minha$/.test(resto))
+    return { acao: 'minhaCara' };
+  const semanaGenero = resto.match(/\bsemana d[oe] (rock|roque|metal|pop|sertanejo|pagode|funk|rap|eletronica|mpb|gospel|forro|reggae|jazz|blues|anime|games|lofi|relax)\b/);
+  if (semanaGenero) return { acao: 'semanaGenero', genero: semanaGenero[1] === 'roque' ? 'rock' : semanaGenero[1] };
+  if (tem(/\b(semana do genero|genero da semana)\b/)) return { acao: 'semanaGenero' };
+  if (tem(/\b(surpreende (o )?dono|surpresa pro dono|surpresa para o dono|abre a live|abertura da live|fila de abertura)\b/))
+    return { acao: 'surpreendeDono' };
+  const recado = resto.match(/\brecado musical(?: pra| para| pro)? (.+?) (?:quando|ao) (?:ele |ela )?entrar(?: no voz)?(?: toca| toca a)? (.+)$/)
+    || resto.match(/\bquando (.+?) entrar(?: no voz)? toca (.+)$/);
+  if (recado) return { acao: 'recadoMusical', pessoa: recado[1].trim(),
+    pedido: limparPedidoVoz(recado[2]) };
+  if (tem(/\brecado musical\b/)) return { acao: 'recadoMusical' };
+  if (tem(/\b(cerebro musical|musica pro horario|musica para o horario|o que combina com essa hora|clima dessa hora)\b/))
+    return { acao: 'cerebroHorario' };
+  if (tem(/\b(anti repeticao|sem repetir banda|alterna banda|variedade de verdade|nao repete banda)\b/)) {
+    if (tem(/\b(desliga|desligar|para|parar|tira)\b/)) return { acao: 'antiRepeticao', ligado: false };
+    return { acao: 'antiRepeticao', ligado: true };
+  }
+  if (tem(/\b(le (a )?sala|ler (a )?sala|clima do canal|como ta o canal|como esta o canal|le o canal|o que vai tocar)\b/))
+    return { acao: 'leSala' };
+  const modoSala = resto.match(/\bmodo (festa|conversa|live)\b/);
+  if (modoSala) return { acao: 'modoSala', modo: modoSala[1],
+    ligado: !/\b(desliga|desligar|para|parar|sai do|tira)\b/.test(resto) };
+  const arquivoVivo = resto.match(/\b(o )?que tocou (ontem( a)? noite|ontem|hoje|essa noite|noite passada)\b/)
+    || resto.match(/\barquivo vivo(?: de)? (ontem|hoje)?\b/);
+  if (arquivoVivo) return { acao: 'arquivoVivo',
+    quando: /ontem|passada/.test(arquivoVivo[0] || '') ? 'ontem' : 'hoje' };
+  if (tem(/\b(exporta|exportar|baixa|baixar|manda em arquivo|salva em arquivo) (minha )?lista\b/) ||
+      tem(/\blista em arquivo\b/))
+    return { acao: 'exportarLista' };
+  const importar = resto.match(/\b(?:importa|importar|adiciona|adicionar|salva|guardar?)\b.*\bplaylist\b.*?(https?:\/\/\S+)?$/)
+    || resto.match(/\bimporta (?:essa |a )?lista (https?:\/\/\S+)$/);
+  if (importar && /playlist|importa/.test(resto) && /lista|playlist/.test(resto)) {
+    return { acao: 'importarLista', pedido: (importar[1] || '').trim() };
+  }
+  if (tem(/\b(limpa minha lista|limpar minha lista|arruma minha lista|tira duplicadas|lista duplicada)\b/))
+    return { acao: 'limparLista' };
+  if (tem(/\b(capitulos da fila|capitulos|fila em capitulos|mostra os capitulos)\b/))
+    return { acao: 'capitulosFila' };
+  if (tem(/\b(so uma de cada|uma de cada banda|sem repetir banda na fila|uma por banda)\b/))
+    return { acao: 'umaDeCada' };
+  const lembrete = resto.match(/\bme lembra(?: de ouvir| de tocar)? (.+?) (amanha|daqui a (\d+) (minutos?|horas?))$/)
+    || resto.match(/\blembrete musical (.+)$/);
+  if (lembrete) return { acao: 'lembreteMusical',
+    pedido: limparPedidoVoz(lembrete[1]),
+    texto: resto };
+  if (tem(/\b(estatistica do servidor|estatisticas do servidor|numeros do servidor|estatistica musical)\b/))
+    return { acao: 'estatisticaServidor' };
   if (tem(/\bradio\b/)) {
     if (tem(/\b(desliga|desligar|para|parar|tira)\b/)) return { acao: 'radio', ligado: false };
     if (tem(/\b(liga|ligar|comeca|inicia|toca)\b/)) return { acao: 'radio', ligado: true };
     return { acao: 'radio' };
   }
+  // 1c) v88 aprovados: DJ de verdade, filme, maratona, galera ama
+  if (tem(/\b(dj de verdade|modo dj|seja meu dj|vira dj|le meu gosto|ler meu gosto|entende meu gosto)\b/)) {
+    if (tem(/\b(desliga|desligar|para|parar|tira|sai do)\b/)) return { acao: 'djVerdade', ligado: false };
+    if (tem(/\b(liga|ligar|comeca|inicia|fica|continua)\b/)) return { acao: 'djVerdade', ligado: true };
+    return { acao: 'djVerdade' };
+  }
+  if (tem(/\b(toca|coloca|bota|poe|solta|manda|quero|escolhe|decide|capricha|surpreende)\b/) &&
+      tem(/\b(uma que eu vou gostar|algo que eu vou gostar|que eu vou gostar|do meu estilo|meu estilo|combina comigo|que combina comigo|escolhe pra mim|escolhe para mim|decide pra mim|manda uma boa|uma boa ai|uma boa pra mim|algo pra mim|uma pra mim|do meu jeito|meu gosto|que eu goste|vou gostar)\b/))
+    return { acao: 'djVerdade' };
+  if (tem(/\b(o que combina comigo|que combina comigo|qual combina comigo|o que eu vou gostar|que eu vou gostar|capricha|manda bem|escolhe ai pra mim)\b/))
+    return { acao: 'djVerdade' };
+  const filme = resto.match(/\b(?:toca|coloca|bota|poe|solta|manda|quero ouvir|quero)\s+(?:a\s+)?(?:musica|trilha|tema|abertura)?\s*(?:do|da|de)\s+(?:filme|serie|desenho|novela)\s+(.+)$/) ||
+    resto.match(/\b(?:trilha|tema|musica|abertura)\s+(?:do|da|de)\s+(?:filme|serie|desenho|novela)\s+(.+)$/) ||
+    resto.match(/\b(?:toca|coloca|bota|poe|solta|manda)\s+(?:a\s+)?do\s+(?:filme|serie)\s+(.+)$/);
+  if (filme && limparPedidoVoz(filme[1]).length >= 2)
+    return { acao: 'musicaFilme', pedido: limparPedidoVoz(filme[1]) };
+  const maratona = resto.match(/\bmaratona\s+(?:de\s+|do\s+|da\s+)?(.+)$/) ||
+    resto.match(/\bdiscografia\s+(?:completa\s+)?(?:de\s+|do\s+|da\s+)?(.+)$/) ||
+    resto.match(/\btodos os albuns\s+(?:de\s+|do\s+|da\s+)?(.+)$/);
+  if (maratona && limparPedidoVoz(maratona[1]).length >= 2)
+    return { acao: 'maratona', pedido: limparPedidoVoz(maratona[1]) };
+  if (tem(/\b(so as que (a )?galera ama|as que (a )?galera ama|que (a )?galera ama|galera ama|mais guardadas|mais amadas|favoritas do servidor|preferidas do servidor|que todo mundo guarda|as queridinhas|queridinhas do servidor)\b/))
+    return { acao: 'galeraAma' };
   // 2) Preferencia / preferidas
   if (tem(/\b(da|dar|deixa|deixar|coloca|colocar|poe|por|bota|botar|passa|passar|joga|jogar) (a )?preferencia\b/) &&
       tem(/\b(lista|playlist|preferidas?|favoritas?)\b/))
@@ -1240,7 +1430,14 @@ const ACOES_VOZ_IA = ['tocar','proxima','pausa','continua','parar','anterior',
   'batalhaBandas','musicaDoDia','enqueteVoz','sorteioVoz','avisaGalera',
   'placarLive','clipar','radio','refrao','versao','descoberta',
   'salvaSessao','filaInteligente','crossfade','musicaDoJogo','modoShow',
-  'preferenciaMusica','avancar','votarPular','clima','surpresa','deNovo','essaNao','ajudaVoz'];
+  'preferenciaMusica','avancar','votarPular','clima','surpresa','deNovo','essaNao','ajudaVoz',
+  'djVerdade','musicaFilme','maratona','galeraAma','perfilMusical',
+  'tocaIgualEle','compatibilidade','radioPessoal','bandaNova','memoriaSessao',
+  'favoritasAutomaticas','dueloGosto','galeraVoz','aniversarioMusical','evolucaoGosto',
+  'capricha','descobertaSegura','cartaSemana','todoMundoGuardou','sessaoAoVivo','voltaTempo',
+  'meConhece','tituloMusical','minhaCara','semanaGenero','surpreendeDono','recadoMusical',
+  'cerebroHorario','antiRepeticao','leSala','modoSala','arquivoVivo','exportarLista',
+  'importarLista','limparLista','capitulosFila','umaDeCada','lembreteMusical','estatisticaServidor'];
 function validarComandoVozIA(bruto) {
   let obj = bruto;
   if (typeof bruto === 'string') {
@@ -1250,7 +1447,7 @@ function validarComandoVozIA(bruto) {
   }
   if (!obj || typeof obj !== 'object' || !ACOES_VOZ_IA.includes(obj.acao)) return null;
   const cmd = { acao: obj.acao };
-  if (['tocar','preferenciaMusica','dedicar','batalhaBandas','contagemLive','alarme'].includes(obj.acao)) {
+  if (['tocar','preferenciaMusica','dedicar','batalhaBandas','contagemLive','alarme','musicaFilme','maratona'].includes(obj.acao)) {
     cmd.pedido = limparPedidoVoz(normalizarFala(obj.pedido || '')).slice(0, 120);
     if (cmd.pedido.length < 2 && !['contagemLive','alarme','batalhaBandas'].includes(obj.acao)) return null;
   }
@@ -1265,7 +1462,25 @@ function validarComandoVozIA(bruto) {
     const min = Number(obj.minutos);
     cmd.minutos = isFinite(min) && min > 0 ? Math.min(60, Math.round(min)) : 5;
   }
-  if (['radio','filaInteligente','crossfade','modoShow'].includes(obj.acao) && typeof obj.ligado === 'boolean') cmd.ligado = obj.ligado;
+  if (['radio','filaInteligente','crossfade','modoShow','djVerdade','radioPessoal','sessaoAoVivo','antiRepeticao'].includes(obj.acao) && typeof obj.ligado === 'boolean') cmd.ligado = obj.ligado;
+  if (obj.acao === 'modoSala') {
+    cmd.modo = ['festa','conversa','live'].includes(obj.modo) ? obj.modo : 'festa';
+    cmd.ligado = obj.ligado !== false;
+  }
+  if (obj.acao === 'arquivoVivo') cmd.quando = obj.quando === 'ontem' ? 'ontem' : 'hoje';
+  if (obj.acao === 'semanaGenero') {
+    cmd.genero = normalizarFala(obj.genero || obj.pedido || '').split(' ')[0];
+    if (cmd.genero && !GENEROS_VOZ[cmd.genero]) cmd.genero = '';
+  }
+  if (obj.acao === 'recadoMusical') {
+    cmd.pessoa = normalizarFala(obj.pessoa || obj.alvo || '').slice(0, 60);
+    cmd.pedido = limparPedidoVoz(normalizarFala(obj.pedido || '')).slice(0, 120);
+    if (!cmd.pessoa || cmd.pedido.length < 2) return null;
+  }
+  if (['tocaIgualEle','compatibilidade','dueloGosto'].includes(obj.acao)) {
+    cmd.pessoa = normalizarFala(obj.pessoa || obj.alvo || obj.pedido || '').slice(0, 60);
+    if (!cmd.pessoa) return null;
+  }
   if (obj.acao === 'versao') cmd.texto = /acust/.test(normalizarFala(obj.texto || '')) ? 'acustica' : 'ao vivo';
   if (obj.acao === 'descoberta') {
     cmd.texto = ['nova','lancamentos','decada','classicos'].includes(obj.texto) ? obj.texto : 'nova';
@@ -1400,6 +1615,27 @@ const EXTRAS_PADRAO = {
   batalhaBandas: true, musicaDoDia: true, radio: false,
   crossfade: true, refrao: true, versao: true, descoberta: true,
   filaInteligente: false, salvaSessao: true, musicaDoJogo: true, modoShow: true,
+  djVerdade: true, pedidoFoto: true, musicaFilme: true, maratona: true, galeraAma: true,
+  perfilMusical: true,
+  tocaIgualEle: true,
+  compatibilidade: true,
+  radioPessoal: true,
+  bandaNova: true,
+  memoriaSessao: true,
+  favoritasAutomaticas: true,
+  dueloGosto: true,
+  galeraVoz: true,
+  aniversarioMusical: true,
+  evolucaoGosto: true,
+  capricha: true, descobertaSegura: true, cartaSemana: true,
+  meConhece: true, tituloMusical: true, minhaCara: true,
+  semanaGenero: true, surpreendeDono: true, recadoMusical: true,
+  cerebroHorario: true, antiRepeticao: true, leSala: true,
+  modoSala: true, arquivoVivo: true, exportarLista: true,
+  importarLista: true, limparLista: true, capitulosFila: true,
+  umaDeCada: true, termometroPainel: true, climaSituacao: true,
+  lembreteMusical: true, estatisticaServidor: true,
+  todoMundoGuardou: true, sessaoAoVivo: true, voltaTempo: true,
 };
 const EXTRAS_NOMES = {
   karaoke: '🎤 Karaokê', duelo: '⚔️ Duelo de DJs', genero: '🎸 Modo gênero',
@@ -1417,7 +1653,35 @@ const EXTRAS_NOMES = {
   refrao: '🎯 Toca no refrão', versao: '🎸 Versão ao vivo/acústica',
   descoberta: '🔭 Descoberta', filaInteligente: '🧠 Fila inteligente',
   salvaSessao: '💾 Salva essa sessão', musicaDoJogo: '🎮 Música do jogo',
-  modoShow: '🎙️ Modo show',
+  modoShow: '🎙️ Modo show', djVerdade: '🎧 DJ de verdade',
+  pedidoFoto: '📸 Pedido por foto', musicaFilme: '🎬 Música do filme',
+  maratona: '🏃 Maratona', galeraAma: '❤️ Só as que a galera ama',
+  perfilMusical: '🎼 Perfil musical no privado',
+  tocaIgualEle: '👥 Toca igual a ele',
+  compatibilidade: '💘 Compatibilidade de gosto',
+  radioPessoal: '📻 Rádio pessoal que aprende',
+  bandaNova: '🆕 Indica banda nova',
+  memoriaSessao: '🌙 Memória de sessão',
+  favoritasAutomaticas: '⭐ Favoritas automáticas',
+  dueloGosto: '⚔️ Duelo de gosto',
+  galeraVoz: '🎧 Toca para a galera do voz',
+  aniversarioMusical: '🎂 Aniversário musical',
+  evolucaoGosto: '📈 Evolução do gosto',
+  capricha: '✨ Capricha (melhor fila)', descobertaSegura: '🧭 Descoberta segura',
+  cartaSemana: '💌 Carta da semana', todoMundoGuardou: '📌 A que todo mundo guardou',
+  sessaoAoVivo: '🎤 Sessão ao vivo', voltaTempo: '⏳ Volta no tempo',
+  meConhece: '🪞 Me conhece', tituloMusical: '🏅 Título musical',
+  minhaCara: '🎯 Toca a minha cara', semanaGenero: '📅 Semana do gênero',
+  surpreendeDono: '👑 Surpreende o dono', recadoMusical: '💌 Recado musical',
+  cerebroHorario: '🧠 Cérebro musical por horário',
+  antiRepeticao: '🔀 Anti-repetição inteligente', leSala: '👀 Lê a sala',
+  modoSala: '🎉 Modos festa/conversa/live', arquivoVivo: '🗂️ Arquivo vivo',
+  exportarLista: '📤 Exportar lista em arquivo',
+  importarLista: '📥 Importar lista por link', limparLista: '🧹 Limpa minha lista',
+  capitulosFila: '📖 Fila com capítulos', umaDeCada: '🎸 Só uma de cada banda',
+  termometroPainel: '🌡️ Termômetro fogo/gelo no painel',
+  climaSituacao: '🌈 Clima por situação', lembreteMusical: '⏰ Lembrete musical',
+  estatisticaServidor: '📊 Estatística do servidor',
 };
 function normalizarExtras(dados) {
   const d = (dados && typeof dados === 'object') ? dados : {};
@@ -1595,6 +1859,593 @@ function consultaDescoberta(tipo, decada) {
   if (tipo === 'classicos') return 'classicos eternos hits de todos os tempos';
   return 'musicas novas desconhecidas boas descoberta';
 }
+
+// --- v88 aprovados: DJ de verdade, foto, filme, maratona, galera ama ---
+// Energia do canal: sinais simples e honestos (gente no voz, pedidos e
+// musicas recentes, fila). Animado sobe o ritmo; esfriou troca o estilo.
+function energiaCanal(sinais) {
+  const d = sinais || {};
+  const pessoas = Math.max(0, Number(d.pessoasVoz) || 0);
+  const recentes = Math.max(0, Number(d.tocadasRecentes) || 0);
+  const fila = Math.max(0, Number(d.tamanhoFila) || 0);
+  const pedidos = Math.max(0, Number(d.pedidosRecentes) || 0);
+  const pontos = pessoas * 2 + recentes + Math.min(fila, 10) + pedidos * 2;
+  const nivel = pontos >= 14 ? 'animado' : (pontos <= 5 ? 'esfriou' : 'normal');
+  return { nivel, pontos };
+}
+// Estilo da pessoa: artistas que ela guarda/poe (titulo "Artista - Musica").
+function estiloDaPessoa(itensLista, historicoPessoa) {
+  const contagem = new Map();
+  const somar = (titulo, peso) => {
+    const t = String(titulo || '');
+    const artista = t.includes(' - ') ? t.split(' - ')[0].trim() : '';
+    if (!artista || artista.length < 2 || artista.length > 40) return;
+    if (/official|audio|video|lyrics|vevo/i.test(artista)) return;
+    contagem.set(artista, (contagem.get(artista) || 0) + peso);
+  };
+  for (const i of ordenarPreferidas(itensLista || [])) {
+    somar(i.titulo || i.title, 2 + pontuacaoPreferida(i));
+  }
+  for (const h of (historicoPessoa || [])) somar(h && h.title, 2);
+  const artistas = [...contagem.entries()].sort((a, b) => b[1] - a[1])
+    .slice(0, 4).map(([nome]) => nome);
+  return { artistas };
+}
+function consultaDjVerdade(estilo, energia, seed) {
+  const artistas = (estilo && estilo.artistas) || [];
+  const nivel = (energia && energia.nivel) || 'normal';
+  const clima = nivel === 'animado' ? 'hits animados energia festa'
+    : (nivel === 'esfriou' ? 'acustico relaxante classicos' : 'hits boas');
+  if (!artistas.length) return 'musicas ' + clima;
+  // Gira entre os artistas favoritos (seed = hora + total de pedidos):
+  // variedade de verdade, sem cair sempre nas mesmas duas bandas.
+  const giro = Math.abs(Math.floor(Number(seed) || 0)) % Math.min(artistas.length, 4);
+  const escolhidos = [artistas[giro], artistas[(giro + 1) % artistas.length]]
+    .filter((v, i, arr) => v && arr.indexOf(v) === i);
+  return escolhidos.join(' ') + ' musicas parecidas ' + clima;
+}
+function escolherDjVerdade(candidatas, urlsRecentes, bloqueadasUrls) {
+  const recentes = new Set(urlsRecentes || []);
+  const bloqueadas = new Set(bloqueadasUrls || []);
+  return (candidatas || []).find((t) => t && t.url &&
+    !recentes.has(t.url) && !bloqueadas.has(t.url)) || null;
+}
+function consultaFilme(nome) {
+  return String(nome || '').trim() + ' trilha sonora tema principal soundtrack';
+}
+function consultaMaratona(artista) {
+  return String(artista || '').trim() + ' discografia album completo full album';
+}
+// Mais guardadas do servidor: soma as listas de todo mundo por musica.
+function maisGuardadasServidor(dadosLista, limite) {
+  const d = normalizarDadosLista(dadosLista);
+  const porUrl = new Map();
+  for (const lista of Object.values(d.usuarios)) {
+    for (const i of lista.itens) {
+      const chave = i.tocarUrl || i.url;
+      const atual = porUrl.get(chave) || { url: i.url, tocarUrl: chave,
+        titulo: i.titulo, thumbnail: i.thumbnail || null, guardadas: 0, tocadas: 0, pessoas: 0 };
+      atual.guardadas += Math.max(1, Number(i.vezesGuardada) || 0);
+      atual.tocadas += Number(i.vezesTocada) || 0;
+      atual.pessoas += 1;
+      porUrl.set(chave, atual);
+    }
+  }
+  return [...porUrl.values()]
+    .map((x) => ({ ...x, pontos: x.pessoas * 3 + x.guardadas + x.tocadas * 2 }))
+    .sort((a, b) => b.pontos - a.pontos)
+    .slice(0, Math.max(1, Number(limite) || 10));
+}
+function pedidoFotoValido(anexo) {
+  if (!anexo || !anexo.url) return false;
+  const tipo = String(anexo.contentType || anexo.content_type || '');
+  if (tipo && !/^image\//i.test(tipo)) return false;
+  if (!tipo && !/\.(png|jpe?g|webp|gif)(\?|$)/i.test(String(anexo.url))) return false;
+  const tamanho = Number(anexo.size) || 0;
+  return tamanho <= 8 * 1024 * 1024;
+}
+function extrairMusicaFotoTexto(texto) {
+  const t = String(texto || '').trim();
+  const m = t.match(/\{[\s\S]*\}/);
+  if (m) {
+    try {
+      const o = JSON.parse(m[0]);
+      const artista = String(o.artista || o.artist || '').trim();
+      const titulo = String(o.titulo || o.title || o.musica || '').trim();
+      if (titulo) return artista ? artista + ' - ' + titulo : titulo;
+      return null;
+    } catch (_) {}
+  }
+  const linha = t.split(/\r?\n/).map((x) => x.trim()).filter(Boolean)[0] || '';
+  if (/nao (consegui|identifiquei|sei)|nenhuma musica/i.test(normalizarFala(linha))) return null;
+  return linha.length >= 3 && linha.length <= 120 ? linha : null;
+}
+
+// Historico PERMANENTE de pedidos por pessoa (v88, detalhe do senhor):
+// todas as musicas que ela ja pediu desde ja, agregado por musica/artista,
+// sincronizando entre PCs. E a memoria de gosto do DJ de verdade.
+function artistaDoTitulo(titulo) {
+  const t = String(titulo || '');
+  const artista = t.includes(' - ') ? t.split(' - ')[0].trim() : '';
+  if (!artista || artista.length < 2 || artista.length > 40) return '';
+  if (/official|audio|video|lyrics|vevo/i.test(artista)) return '';
+  return artista;
+}
+function normalizarHistoricoPedidos(dados) {
+  const d = (dados && typeof dados === 'object') ? dados : {};
+  const usuarios = {};
+  if (d.usuarios && typeof d.usuarios === 'object') {
+    for (const [uid, u] of Object.entries(d.usuarios)) {
+      if (!uid || !u || typeof u !== 'object') continue;
+      const musicas = {};
+      if (u.musicas && typeof u.musicas === 'object') {
+        for (const [url, m] of Object.entries(u.musicas)) {
+          if (!url || !m) continue;
+          musicas[String(url)] = { titulo: String(m.titulo || url).slice(0, 200),
+            vezes: Math.max(1, Number(m.vezes) || 1),
+            primeiraVez: Number(m.primeiraVez) || 0,
+            ultimaVez: Number(m.ultimaVez) || 0 };
+        }
+      }
+      const lista = Object.entries(musicas)
+        .sort((a, b) => b[1].ultimaVez - a[1].ultimaVez).slice(0, 2000);
+      const artistas = {};
+      let total = 0;
+      for (const [, m] of lista) {
+        total += m.vezes;
+        const a = artistaDoTitulo(m.titulo);
+        if (a) artistas[a] = (artistas[a] || 0) + m.vezes;
+      }
+      usuarios[String(uid)] = { nome: String(u.nome || ''),
+        totalPedidos: Math.max(total, Number(u.totalPedidos) || 0),
+        musicas: Object.fromEntries(lista), artistas,
+        atualizadoEm: Number(u.atualizadoEm) || 0 };
+    }
+  }
+  return { usuarios, atualizadoEm: Number(d.atualizadoEm) || 0 };
+}
+function registrarHistoricoPedido(dados, userId, nome, track, agora) {
+  const ts = Number(agora) || Date.now();
+  const d = normalizarHistoricoPedidos(dados);
+  const uid = String(userId || '');
+  if (!uid || !track || !(track.url || track.tocarUrl)) return { ok: false, dados: d };
+  const u = d.usuarios[uid] || { nome: '', totalPedidos: 0, musicas: {}, artistas: {}, atualizadoEm: 0 };
+  const url = String(track.url || track.tocarUrl);
+  const atual = u.musicas[url] || { titulo: String(track.title || track.titulo || url).slice(0, 200),
+    vezes: 0, primeiraVez: ts, ultimaVez: ts };
+  atual.vezes += 1;
+  atual.ultimaVez = ts;
+  if (track.title || track.titulo) atual.titulo = String(track.title || track.titulo).slice(0, 200);
+  u.musicas[url] = atual;
+  if (nome) u.nome = String(nome);
+  u.atualizadoEm = ts;
+  d.usuarios[uid] = u;
+  d.atualizadoEm = ts;
+  return { ok: true, dados: normalizarHistoricoPedidos(d) };
+}
+function mesclarHistoricoPedidos(local, remoto) {
+  const a = normalizarHistoricoPedidos(local), b = normalizarHistoricoPedidos(remoto);
+  const usuarios = {};
+  for (const uid of new Set([...Object.keys(a.usuarios), ...Object.keys(b.usuarios)])) {
+    const ua = a.usuarios[uid] || { musicas: {} }, ub = b.usuarios[uid] || { musicas: {} };
+    const musicas = {};
+    for (const url of new Set([...Object.keys(ua.musicas || {}), ...Object.keys(ub.musicas || {})])) {
+      const ma = (ua.musicas || {})[url], mb = (ub.musicas || {})[url];
+      if (!ma) { musicas[url] = mb; continue; }
+      if (!mb) { musicas[url] = ma; continue; }
+      musicas[url] = { titulo: mb.ultimaVez >= ma.ultimaVez ? mb.titulo : ma.titulo,
+        vezes: Math.max(ma.vezes, mb.vezes),
+        primeiraVez: Math.min(ma.primeiraVez || mb.primeiraVez, mb.primeiraVez || ma.primeiraVez),
+        ultimaVez: Math.max(ma.ultimaVez, mb.ultimaVez) };
+    }
+    usuarios[uid] = { nome: ub.nome || ua.nome || '',
+      totalPedidos: Math.max(ua.totalPedidos || 0, ub.totalPedidos || 0),
+      musicas, atualizadoEm: Math.max(ua.atualizadoEm || 0, ub.atualizadoEm || 0) };
+  }
+  return normalizarHistoricoPedidos({ usuarios,
+    atualizadoEm: Math.max(a.atualizadoEm, b.atualizadoEm) });
+}
+// Variedade que a pessoa mais gosta: artistas do registro inteiro,
+// ponderados por vezes pedidas; seed gira a escolha pra nao repetir sempre.
+function estiloDoRegistro(registroUsuario, itensLista) {
+  const contagem = new Map();
+  const artistas = (registroUsuario && registroUsuario.artistas) || {};
+  for (const [nome, vezes] of Object.entries(artistas)) {
+    contagem.set(nome, (contagem.get(nome) || 0) + Number(vezes || 0) * 2);
+  }
+  for (const i of ordenarPreferidas(itensLista || [])) {
+    const a = artistaDoTitulo(i.titulo || i.title);
+    if (a) contagem.set(a, (contagem.get(a) || 0) + 2 + pontuacaoPreferida(i));
+  }
+  const ordenados = [...contagem.entries()].sort((x, y) => y[1] - x[1]);
+  return { artistas: ordenados.slice(0, 6).map(([n]) => n),
+    variedade: ordenados.length,
+    totalPedidos: Number(registroUsuario && registroUsuario.totalPedidos) || 0 };
+}
+
+// --- Gosto/perfil/sessao (v88) ---
+function graficoBarras(itens, largura) {
+  const max = Math.max(1, ...(itens || []).map((i) => Number(i.valor) || 0));
+  return (itens || []).map((i) => {
+    const n = Math.max(1, Math.round((Number(i.valor) || 0) / max * (largura || 12)));
+    return '█'.repeat(n) + ' ' + i.nome + ' (' + (Number(i.valor) || 0) + ')';
+  }).join('\n');
+}
+function perfilMusicalTexto(registro, nome) {
+  const artistas = Object.entries((registro && registro.artistas) || {})
+    .sort((a, b) => b[1] - a[1]).slice(0, 8)
+    .map(([n, v]) => ({ nome: n, valor: v }));
+  const total = Number(registro && registro.totalPedidos) || 0;
+  if (!artistas.length || !total) {
+    return '🎼 **' + nome + '**, ainda estou aprendendo seu gosto: pede umas músicas '
+      + 'que eu guardo tudo no seu registro e monto seu perfil.';
+  }
+  return '🎼 **Perfil musical de ' + nome + '**\n'
+    + total + ' pedidos no registro • ' + artistas.length + ' bandas no topo\n\n'
+    + graficoBarras(artistas, 12)
+    + '\n\nSeu estilo é puxado para **' + artistas[0].nome + '**'
+    + (artistas[1] ? ', com **' + artistas[1].nome + '** logo atrás' : '') + '.';
+}
+function compatibilidadeGosto(regA, regB) {
+  const a = (regA && regA.artistas) || {}, b = (regB && regB.artistas) || {};
+  const nomes = new Set([...Object.keys(a), ...Object.keys(b)]);
+  if (!nomes.size || !Object.keys(a).length || !Object.keys(b).length) {
+    return { porcentagem: 0, emComum: [], suficiente: false };
+  }
+  let inter = 0, uniao = 0;
+  const emComum = [];
+  for (const n of nomes) {
+    inter += Math.min(a[n] || 0, b[n] || 0);
+    uniao += Math.max(a[n] || 0, b[n] || 0);
+    if (a[n] && b[n]) emComum.push(n);
+  }
+  return { porcentagem: uniao ? Math.round(inter / uniao * 100) : 0,
+    emComum: emComum.slice(0, 5), suficiente: true };
+}
+function misturaGostos(registros, limite) {
+  const contagem = new Map();
+  for (const reg of registros || []) {
+    for (const [nome, vezes] of Object.entries((reg && reg.artistas) || {})) {
+      contagem.set(nome, (contagem.get(nome) || 0) + Number(vezes || 0));
+    }
+  }
+  return [...contagem.entries()].sort((x, y) => y[1] - x[1])
+    .slice(0, limite || 6).map(([nome, valor]) => ({ nome, valor }));
+}
+function favoritasAutomaticasDe(registro, bloqueadasUrls, limite) {
+  const bloq = new Set(bloqueadasUrls || []);
+  return Object.entries((registro && registro.musicas) || {})
+    .filter(([url, m]) => !bloq.has(url) && !(Number(m.puladas) > 0))
+    .sort((a, b) => b[1].vezes - a[1].vezes || b[1].ultimaVez - a[1].ultimaVez)
+    .slice(0, limite || 10)
+    .map(([url, m]) => ({ url, titulo: m.titulo, vezes: m.vezes }));
+}
+function evolucaoGostoTexto(registro, nome, agora) {
+  const musicas = Object.values((registro && registro.musicas) || {});
+  if (musicas.length < 3) {
+    return '📈 **' + nome + '**, seu registro ainda é novo: conforme você pede, '
+      + 'eu guardo a data de cada música e mostro como seu gosto evoluiu.';
+  }
+  const ts = Number(agora) || Date.now();
+  const corte = ts - 180 * 24 * 3600 * 1000;
+  const antes = {}, agoraArt = {};
+  for (const m of musicas) {
+    const a = artistaDoTitulo(m.titulo);
+    if (!a) continue;
+    if (m.primeiraVez && m.primeiraVez < corte) antes[a] = (antes[a] || 0) + m.vezes;
+    else agoraArt[a] = (agoraArt[a] || 0) + m.vezes;
+  }
+  const topo = (o) => Object.entries(o).sort((x, y) => y[1] - x[1]).slice(0, 4)
+    .map(([n, v]) => ({ nome: n, valor: v }));
+  const aT = topo(antes), bT = topo(agoraArt);
+  return '📈 **Evolução do gosto de ' + nome + '**\n\n**Antes:**\n'
+    + (aT.length ? graficoBarras(aT, 10) : '(registro começando)')
+    + '\n\n**Agora:**\n' + (bT.length ? graficoBarras(bT, 10) : '(sem pedidos recentes)');
+}
+function primeiraMusicaRegistro(registro) {
+  const lista = Object.entries((registro && registro.musicas) || {})
+    .filter(([, m]) => m.primeiraVez)
+    .sort((a, b) => a[1].primeiraVez - b[1].primeiraVez);
+  if (!lista.length) return null;
+  return { url: lista[0][0], titulo: lista[0][1].titulo, quando: lista[0][1].primeiraVez };
+}
+function ehAniversarioEntrada(joinedAt, agora) {
+  if (!joinedAt) return false;
+  const j = new Date(joinedAt), h = new Date(Number(agora) || Date.now());
+  return j.getDate() === h.getDate() && j.getMonth() === h.getMonth()
+    && h.getFullYear() > j.getFullYear();
+}
+// Memoria de sessao: faixas por noite (data), pra recriar noite boa.
+function normalizarSessoes(dados) {
+  const d = (dados && typeof dados === 'object') ? dados : {};
+  const noites = {};
+  if (d.noites && typeof d.noites === 'object') {
+    for (const [data, n] of Object.entries(d.noites)) {
+      if (!n || !Array.isArray(n.faixas)) continue;
+      noites[data] = { faixas: n.faixas.filter((f) => f && f.url).slice(0, 60)
+        .map((f) => ({ titulo: String(f.titulo || '').slice(0, 200), url: String(f.url) })),
+        atualizadoEm: Number(n.atualizadoEm) || 0 };
+    }
+  }
+  const chaves = Object.keys(noites).sort().slice(-30);
+  return { noites: Object.fromEntries(chaves.map((k) => [k, noites[k]])) };
+}
+function registrarSessaoFaixa(dados, track, agora) {
+  const ts = Number(agora) || Date.now();
+  const data = new Date(ts).toISOString().slice(0, 10);
+  const d = normalizarSessoes(dados);
+  if (!track || !track.url) return { ok: false, dados: d };
+  const noite = d.noites[data] || { faixas: [], atualizadoEm: 0 };
+  if (!noite.faixas.some((f) => f.url === track.url)) {
+    noite.faixas.push({ titulo: String(track.title || track.titulo || '').slice(0, 200), url: String(track.url) });
+  }
+  noite.atualizadoEm = ts;
+  d.noites[data] = noite;
+  return { ok: true, dados: normalizarSessoes(d) };
+}
+function melhorNoiteAnterior(dados, agora) {
+  const hoje = new Date(Number(agora) || Date.now()).toISOString().slice(0, 10);
+  const d = normalizarSessoes(dados);
+  const candidatas = Object.entries(d.noites)
+    .filter(([data, n]) => data < hoje && n.faixas.length >= 3)
+    .sort((a, b) => b[1].faixas.length - a[1].faixas.length || b[0].localeCompare(a[0]));
+  if (!candidatas.length) return null;
+  return { data: candidatas[0][0], faixas: candidatas[0][1].faixas };
+}
+
+// --- Leva capricha/carta/tempo (v88) ---
+function maisOuvidasSemana(registro, agora, limite) {
+  const corte = (Number(agora) || Date.now()) - 7 * 24 * 3600 * 1000;
+  return Object.entries((registro && registro.musicas) || {})
+    .filter(([, m]) => m.ultimaVez >= corte)
+    .sort((a, b) => b[1].vezes - a[1].vezes || b[1].ultimaVez - a[1].ultimaVez)
+    .slice(0, limite || 5)
+    .map(([url, m]) => ({ url, titulo: m.titulo, vezes: m.vezes }));
+}
+function cartaSemanaTexto(registro, nome, agora) {
+  const top = maisOuvidasSemana(registro, agora, 5);
+  const estilo = estiloDoRegistro(registro, []);
+  if (!top.length) {
+    return '💌 **Carta da semana de ' + nome + '**\n\nEssa semana você não pediu '
+      + 'música ainda. Pede umas que na próxima carta eu trago suas mais ouvidas '
+      + 'e uma indicação no seu estilo.';
+  }
+  return '💌 **Carta da semana de ' + nome + '**\n\nSuas 5 mais ouvidas da semana:\n'
+    + top.map((m, i) => (i + 1) + '. **' + m.titulo + '** (' + m.vezes + 'x)').join('\n')
+    + '\n\n🎁 Indicação pra você: algo no estilo de **' +
+    (estilo.artistas[0] || 'quem você ama') + '**, que você ainda não conhece — '
+    + 'fala "Golem, me indica uma banda nova" que eu toco.';
+}
+function maisGuardadaSemana(dadosLista, agora) {
+  const corte = (Number(agora) || Date.now()) - 7 * 24 * 3600 * 1000;
+  const contagem = new Map();
+  for (const lista of Object.values((dadosLista && dadosLista.usuarios) || {})) {
+    for (const item of lista.itens || []) {
+      if (item.criadoEm && item.criadoEm < corte) continue;
+      const url = item.tocarUrl || item.url;
+      if (!url) continue;
+      const atual = contagem.get(url) || { url, titulo: item.titulo || url, pessoas: 0 };
+      atual.pessoas += 1;
+      contagem.set(url, atual);
+    }
+  }
+  const ordenadas = [...contagem.values()].sort((a, b) => b.pessoas - a.pessoas);
+  return ordenadas[0] || null;
+}
+function epocaQueMaisPedia(registro) {
+  const porMes = new Map();
+  for (const m of Object.values((registro && registro.musicas) || {})) {
+    if (!m.primeiraVez) continue;
+    const d = new Date(m.primeiraVez);
+    const chave = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0');
+    porMes.set(chave, (porMes.get(chave) || 0) + m.vezes);
+  }
+  const ordenados = [...porMes.entries()].sort((a, b) => b[1] - a[1]);
+  if (!ordenados.length) return null;
+  const [anoMes, pedidos] = ordenados[0];
+  const musicas = Object.entries((registro && registro.musicas) || {})
+    .filter(([, m]) => {
+      if (!m.primeiraVez) return false;
+      const d = new Date(m.primeiraVez);
+      return (d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0')) === anoMes;
+    })
+    .sort((a, b) => b[1].vezes - a[1].vezes).slice(0, 10)
+    .map(([url, m]) => ({ url, titulo: m.titulo, vezes: m.vezes }));
+  return { anoMes, pedidos, musicas };
+}
+function intercalarDescobertaSegura(conhecidas, novas) {
+  const fila = [];
+  let i = 0, j = 0;
+  while (i < (conhecidas || []).length || j < (novas || []).length) {
+    for (let k = 0; k < 5 && i < conhecidas.length; k++) fila.push(conhecidas[i++]);
+    if (j < (novas || []).length) fila.push(novas[j++]);
+    if (i >= conhecidas.length && j < (novas || []).length && fila.length > 20) break;
+  }
+  return fila;
+}
+
+// --- Leva me conhece/titulo/cara (v88) ---
+function tituloMusicalDe(registro) {
+  const estilo = estiloDoRegistro(registro, []);
+  const total = estilo.totalPedidos;
+  if (!estilo.artistas.length || !total) return { titulo: '🌱 Aprendiz do som', nivel: 0 };
+  const top = estilo.artistas[0];
+  const nivel = total >= 200 ? 5 : total >= 100 ? 4 : total >= 50 ? 3 : total >= 20 ? 2 : 1;
+  const nomes = ['', '🎧 Ouvinte de ' + top, '🔥 Fã declarado de ' + top,
+    '⭐ Conhecedor de ' + top, '👑 Lenda do ' + top, '🏆 Mito vivo do ' + top];
+  return { titulo: nomes[nivel], nivel, banda: top, totalPedidos: total,
+    variedade: estilo.variedade };
+}
+function fraseMeConhece(registro, nome) {
+  const estilo = estiloDoRegistro(registro, []);
+  if (!estilo.artistas.length) {
+    return '🪞 **' + nome + '**, ainda estou te conhecendo: pede umas músicas '
+      + 'que eu guardo tudo e te descrevo pelo seu gosto.';
+  }
+  const titulo = tituloMusicalDe(registro);
+  const segunda = estilo.artistas[1];
+  return '🪞 **Eu te conheço, ' + nome + ':** você é ' + titulo.titulo +
+    ' — ' + estilo.totalPedidos + ' pedidos no registro, ' + estilo.variedade +
+    ' bandas no seu mundo. Seu coração bate por **' + estilo.artistas[0] + '**' +
+    (segunda ? ', mas **' + segunda + '** sempre aparece quando você quer variar' : '') +
+    '. Quando você fala "toca uma que eu vou gostar", eu já sei o caminho.';
+}
+function generoDaSemanaAtual(agora) {
+  const generos = ['rock', 'metal', 'pop', 'rap', 'eletronica', 'mpb', 'reggae'];
+  const semana = Math.floor((Number(agora) || Date.now()) / (7 * 24 * 3600 * 1000));
+  return generos[Math.abs(semana) % generos.length];
+}
+function normalizarRecados(dados) {
+  const d = (dados && typeof dados === 'object') ? dados : {};
+  const recados = Array.isArray(d.recados) ? d.recados
+    .filter((r) => r && r.paraId && r.pedido)
+    .map((r) => ({ paraId: String(r.paraId), paraNome: String(r.paraNome || ''),
+      deId: String(r.deId || ''), deNome: String(r.deNome || ''),
+      pedido: String(r.pedido).slice(0, 120), criadoEm: Number(r.criadoEm) || 0 }))
+    .slice(-50) : [];
+  return { recados };
+}
+
+// --- Leva cerebro/sala/arquivo (v88) ---
+function cerebroHorario(hora) {
+  const h = ((Number(hora) || 0) % 24 + 24) % 24;
+  if (h >= 6 && h < 11) return { periodo: 'manhã', clima: 'leve acustico bom dia energia suave', volumeSugerido: 80 };
+  if (h >= 11 && h < 17) return { periodo: 'tarde', clima: 'hits boas energia', volumeSugerido: 100 };
+  if (h >= 17 && h < 22) return { periodo: 'noite', clima: 'hits animados festa energia', volumeSugerido: 120 };
+  if (h >= 22 || h < 2) return { periodo: 'noite de live', clima: 'hits animados rock energia festa', volumeSugerido: 110 };
+  return { periodo: 'madrugada', clima: 'relaxante acustico calmo lofi', volumeSugerido: 60 };
+}
+function idiomaProvavel(titulo) {
+  const t = String(titulo || '').toLowerCase();
+  if (/\b(ao vivo|acustico|coracao|voce|amor|saudade|noite|vida)\b/.test(t)) return 'portugues';
+  if (/\b(the|love|night|heart|live|official|audio|feat)\b/.test(t)) return 'ingles';
+  return 'outro';
+}
+function epocaProvavel(titulo) {
+  const m = String(titulo || '').match(/\b(19[6-9]\d|20[0-2]\d)\b/);
+  return m ? m[1].slice(0, 3) + '0s' : '';
+}
+// Anti-repeticao inteligente: pontua candidatas contra as ultimas tocadas,
+// alternando banda, epoca e idioma. Menor penalidade vence.
+function escolherAntiRepeticao(candidatas, ultimas) {
+  const lista = (candidatas || []).filter((c) => c && c.url);
+  if (!lista.length) return null;
+  const recentes = (ultimas || []).slice(0, 5);
+  const bandas = new Set(recentes.map((t) => artistaDoTitulo(t.title || t.titulo)).filter(Boolean));
+  const idiomas = recentes.map((t) => idiomaProvavel(t.title || t.titulo));
+  const epocas = new Set(recentes.map((t) => epocaProvavel(t.title || t.titulo)).filter(Boolean));
+  const urls = new Set(recentes.map((t) => t.url));
+  let melhor = null, melhorNota = Infinity;
+  for (const c of lista) {
+    if (urls.has(c.url)) continue;
+    let nota = 0;
+    const banda = artistaDoTitulo(c.title || c.titulo);
+    if (banda && bandas.has(banda)) nota += 10;
+    if (idiomas[0] && idiomaProvavel(c.title || c.titulo) === idiomas[0]) nota += 3;
+    const ep = epocaProvavel(c.title || c.titulo);
+    if (ep && epocas.has(ep)) nota += 4;
+    if (nota < melhorNota) { melhorNota = nota; melhor = c; }
+  }
+  return melhor || lista[0];
+}
+function textoLeSala(dados) {
+  const d = dados || {};
+  const energia = d.energia || { nivel: 'normal', pontos: 0 };
+  const cerebro = cerebroHorario(d.hora);
+  return '👀 **Lendo a sala:** ' + (d.pessoasNoVoz || 0) + ' pessoa(s) no voz, canal **' +
+    energia.nivel + '** (' + energia.pontos + ' pontos de energia), fila com ' +
+    (d.tamanhoFila || 0) + ' música(s)' +
+    (d.modoSala ? ', modo **' + d.modoSala + '** ligado' : '') +
+    '.\n🧠 Pelo horário (' + cerebro.periodo + '), o clima ideal é: ' + cerebro.clima +
+    '.\n🎵 ' + (d.proxima ? 'A próxima é **' + d.proxima + '**.'
+      : 'Fila vazia: o DJ escolhe pelo gosto de quem está aqui.');
+}
+function arquivoVivoTexto(sessoes, quando, agora) {
+  const ts = Number(agora) || Date.now();
+  const alvo = new Date(quando === 'ontem' ? ts - 24 * 3600 * 1000 : ts)
+    .toISOString().slice(0, 10);
+  const noite = normalizarSessoes(sessoes).noites[alvo];
+  if (!noite || !noite.faixas.length) {
+    return '🗂️ Arquivo vivo: nada guardado de ' +
+      (quando === 'ontem' ? 'ontem à noite' : 'hoje') +
+      ' ainda. Conforme toca, eu guardo cada noite aqui.';
+  }
+  return '🗂️ **O que tocou ' + (quando === 'ontem' ? 'ontem à noite' : 'hoje') +
+    '** (' + alvo.split('-').reverse().join('/') + '):\n' +
+    noite.faixas.slice(0, 30).map((f, i) => (i + 1) + '. ' + f.titulo).join('\n');
+}
+function exportarListaTexto(itens, nome) {
+  const lista = itens || [];
+  return 'Lista permanente de ' + nome + ' — Golem Bot (criado por Pedrão_PH)\n' +
+    lista.length + ' musica(s)\n\n' +
+    lista.map((i, n) => (n + 1) + '. ' + (i.titulo || i.title || '') + '\n   ' +
+      (i.tocarUrl || i.url || '')).join('\n') + '\n';
+}
+
+// --- Painel troca + leva lista/fila/estatistica (v88) ---
+function painelPrecisaTrocar(urlPainel, urlAtual) {
+  return !!urlAtual && urlPainel !== urlAtual;
+}
+function termometroPainel(energiaPontos, pessoasNoVoz) {
+  const pontos = Number(energiaPontos) || 0;
+  if (pontos >= 14) return '🔥🔥🔥 FOGO — canal pegando fogo';
+  if (pontos >= 9) return '🔥🔥 Esquentando';
+  if (pontos >= 5) return '🔥 Morno';
+  if ((Number(pessoasNoVoz) || 0) <= 1) return '🧊 Gelo — sala vazia';
+  return '🧊 Esfriou';
+}
+function limparListaItens(itens) {
+  const vistos = new Set();
+  const limpos = [];
+  let duplicadas = 0, foraDoAr = 0;
+  for (const item of itens || []) {
+    const url = item && (item.tocarUrl || item.url);
+    if (!url || !(item.titulo || item.title)) { foraDoAr++; continue; }
+    if (vistos.has(url)) { duplicadas++; continue; }
+    vistos.add(url);
+    limpos.push(item);
+  }
+  return { itens: limpos, duplicadas, foraDoAr };
+}
+function umaDeCadaBanda(fila) {
+  const bandas = new Set();
+  const resultado = [];
+  let removidas = 0;
+  for (const t of fila || []) {
+    const banda = artistaDoTitulo(t.title || t.titulo) || ('sem-banda-' + (t.url || resultado.length));
+    if (bandas.has(banda)) { removidas++; continue; }
+    bandas.add(banda);
+    resultado.push(t);
+  }
+  return { fila: resultado, removidas };
+}
+function capitulosDaFila(fila) {
+  const capitulos = [];
+  for (const t of fila || []) {
+    const banda = artistaDoTitulo(t.title || t.titulo) || 'Variadas';
+    const ultimo = capitulos[capitulos.length - 1];
+    if (ultimo && ultimo.banda === banda) ultimo.musicas.push(t);
+    else capitulos.push({ banda, musicas: [t] });
+  }
+  return capitulos.map((c, i) => ({ numero: i + 1, banda: c.banda,
+    quantidade: c.musicas.length,
+    primeira: c.musicas[0] && (c.musicas[0].title || c.musicas[0].titulo) }));
+}
+function estatisticaServidorTexto(historico, dadosLista) {
+  const usuarios = Object.values((historico && historico.usuarios) || {});
+  const totalPedidos = usuarios.reduce((soma, u) => soma + (Number(u.totalPedidos) || 0), 0);
+  const mistura = misturaGostos(usuarios, 5);
+  let guardadas = 0;
+  for (const lista of Object.values((dadosLista && dadosLista.usuarios) || {})) {
+    guardadas += (lista.itens || []).length;
+  }
+  return '📊 **Estatística musical do servidor**\n' +
+    '🎵 ' + totalPedidos + ' pedidos no registro de todo mundo\n' +
+    '👥 ' + usuarios.length + ' pessoa(s) com gosto conhecido\n' +
+    '📌 ' + guardadas + ' música(s) guardadas nas listas\n' +
+    (mistura.length ? '🏆 Bandas do servidor:\n' +
+      graficoBarras(mistura, 12) : '🏆 Ainda aprendendo o gosto do servidor.');
+}
 // [v83-final-core-fim]
 
 const musicaConfigPath = path.join(__dirname, 'musica-config.json');
@@ -1615,10 +2466,12 @@ let rankingPedidosDados = (() => {
   try { return JSON.parse(fs.readFileSync(rankingPedidosPath, 'utf8')); }
   catch (_) { return { pedidos: [] }; }
 })();
-function registrarPedido(userId, nome) {
+function registrarPedido(userId, nome, tracks) {
   if (!userId) return;
   rankingPedidosDados = registrarPedidoRanking(rankingPedidosDados, userId, nome, Date.now());
   try { fs.writeFileSync(rankingPedidosPath, JSON.stringify(rankingPedidosDados)); } catch (_) {}
+  // v88: registro permanente de pedidos da pessoa (memoria do DJ)
+  if (tracks) registrarHistoricoFaixas(userId, nome, Array.isArray(tracks) ? tracks : [tracks]);
 }
 
 // --- Volume da musica (botoes no painel "Tocando agora") ---
@@ -1994,6 +2847,8 @@ function playNext(guildId) {
   // Troca manual (pular/preferencia/seek) nao repete nem duplica.
   if (session.current && session.fimNatural) {
     session.historico = adicionarHistorico(session.historico, session.current, Date.now());
+    const regSessao = registrarSessaoFaixa(sessoesDados, session.current, Date.now());
+    if (regSessao.ok) { sessoesDados = regSessao.dados; persistirSessoes(); }
     const anterior = { ...session.current, offset: 0, retomadas: 0 };
     if (session.repeticao === 'musica') session.queue.unshift(anterior);
     else if (session.repeticao === 'fila') session.queue.push(anterior);
@@ -2004,6 +2859,13 @@ function playNext(guildId) {
     session.queue = filaInteligenteOrdenar(session.queue); // revezamento
   }
   const track = session.queue.shift();
+  if (track && session.sessaoAoVivo && session.textChannel &&
+      typeof extraLigado === 'function' && extraLigado('sessaoAoVivo')) {
+    enviarComPrioridade(session.textChannel,
+      '🎤 **E agora, ao vivo:** **' + track.title + '**' +
+      (session.queue[0] ? '\n🎤 A próxima é... **' + session.queue[0].title + '**! Contagem: 3... 2... 1...' : ''),
+      'normal').catch(() => {});
+  }
   if (session.current) session.tocadas = (session.tocadas || 0) + 1;
   session.current = track || null;
   saveQueueState(guildId);
@@ -2220,6 +3082,7 @@ async function createSession(guild, voiceChannel, textChannel) {
     escutando: false,
     guildId: guild.id,
   };
+  session.guildRef = guild;
   sessions.set(guild.id, session);
   connection.subscribe(player);
   if (session.modoLive || session.pedidoVoz) {
@@ -5515,6 +6378,7 @@ function ehComandoOuLinkPedirMusica(message, botId) {
   let content = String(message.content || '').trim().replace(/^!/, '');
   content = content.replace(/<@!?\d+>/g, '').trim();
   content = content.replace(/^(eai|eae|oi|ola|fala|opa|hey|salve)?[, ]*golem[, ]*/i, '');
+  if (message.attachments && message.attachments.size) return true; // print de musica
   if (!content) return false;
   if (extrairLinkMusica(content)) return true; // link colado
   const primeira = content.split(/\s+/)[0];
@@ -5530,6 +6394,37 @@ async function apagarComandoPedirMusica(message, botId) {
   catch (e) { return false; } // sem permissao/ ja apagada: silencioso
 }
 // [v83-apagar-comando-fim]
+
+
+// Recado musical (v88): pessoa entra no voz -> toca o recado guardado.
+client.on('voiceStateUpdate', async (antes, depois) => {
+  try {
+    if (!instanciaAtiva || !depois || !depois.channelId) return;
+    if (antes && antes.channelId === depois.channelId) return;
+    if (!extraLigado('recadoMusical')) return;
+    const uid = depois.id || (depois.member && depois.member.id);
+    if (!uid || (depois.member && depois.member.user && depois.member.user.bot)) return;
+    const meus = recadosDados.recados.filter((r) => r.paraId === String(uid));
+    if (!meus.length) return;
+    recadosDados = normalizarRecados({ recados:
+      recadosDados.recados.filter((r) => r.paraId !== String(uid)) });
+    persistirRecados();
+    const guild = depois.guild;
+    const session = guild && sessions.get(guild.id);
+    if (!guild || !session || session.voiceChannelId !== depois.channelId) return;
+    for (const recado of meus.slice(0, 3)) {
+      const tracks = await resolveTracks(recado.pedido);
+      const entrou = enfileirarExtras(session, guild, tracks.slice(0, 1),
+        recado.deId || uid, recado.deNome || 'Recado', false);
+      const canal = canalTextoExtras(session, guild);
+      if (canal && entrou.length) {
+        enviarComPrioridade(canal, '💌 **Recado musical de ' + recado.deNome +
+          ' para <@' + uid + '>:** tocando **' + entrou[0].title + '**!',
+          'importante').catch(() => {});
+      }
+    }
+  } catch (e) { console.error('[RECADO]', e.message); }
+});
 
 client.on('messageCreate', async (message) => {
   // v69: ignora TODAS as mensagens do proprio bot e qualquer coisa no
@@ -5573,6 +6468,26 @@ client.on('messageCreate', async (message) => {
   } catch (e) {}
   try { registrarXp(message); } catch (e) {}
   try { if (typeof extrasMensagem === 'function') extrasMensagem(message); } catch (e) {}
+
+  // v88 importar lista por link (texto): "importa essa playlist pra minha lista <link>"
+  if (/importa/i.test(message.content || '') && /playlist|lista/i.test(message.content || '')) {
+    const mUrl = String(message.content || '').match(/https?:\/\/\S+/);
+    if (mUrl && extraLigado('importarLista')) {
+      try {
+        const sImp = await ensureSession(message);
+        if (sImp) {
+          await executarExtrasVoz(sImp, message.guild, message.author.id,
+            message.author.username, false, false,
+            { acao: 'importarLista', pedido: mUrl[0] },
+            (t) => { message.reply(t).catch(() => {}); });
+          return;
+        }
+      } catch (e) { console.error('[IMPORTAR]', e.message); }
+    }
+  }
+  // v88 pedido por foto: print no #pedir-musica ou chamando o Golem
+  if (message.attachments && message.attachments.size &&
+      await tratarPedidoFoto(message).catch(() => false)) return;
 
   // Sem organizador automatico (pedido do Pedro): mensagem fica onde foi
   // postada. Nada de mover/apagar por assunto/canal.
@@ -6176,7 +7091,7 @@ client.on('messageCreate', async (message) => {
 
     const wasIdle = !s.current && s.queue.length === 0;
     tracks.forEach((t) => { t.pedidoPor = message.author.id; t.pedidoPorNome = message.author.username; });
-    registrarPedido(message.author.id, message.author.username);
+    registrarPedido(message.author.id, message.author.username, tracks);
     s.queue.push(...tracks);
     if (!wasIdle) saveQueueState(message.guild.id);
 
@@ -7506,7 +8421,7 @@ async function tocarItensListaVoz(session, guild, userId, nome, chefe, itens, pr
   persistirListaPermanente();
   if (!tracks.length) { avisar('🎙️ Nao consegui ler sua lista agora, **' + nome + '**.'); return; }
   tracks.forEach((t) => { t.pedidoPor = userId; t.pedidoPorNome = nome; });
-  registrarPedido(userId, nome);
+  registrarPedido(userId, nome, tracks);
   const podePular = !session.current || !session.current.pedidoPor ||
     session.current.pedidoPor === userId || chefe;
   if (preferencia && session.current && !podePular) {
@@ -7557,7 +8472,7 @@ function enfileirarExtras(session, guild, tracks, userId, nome, frente) {
     !musicaBloqueada(bloqueadasDados, userId, t.url));
   if (!lista.length) return [];
   lista.forEach((t) => { t.pedidoPor = userId; t.pedidoPorNome = nome; });
-  registrarPedido(userId, nome);
+  registrarPedido(userId, nome, lista);
   const estavaParado = !session.current && !session.queue.length;
   if (frente && session.current) session.queue = [...lista, ...session.queue];
   else session.queue.push(...lista);
@@ -7757,6 +8672,15 @@ setInterval(async () => {
       extrasDados.alarmes = extrasDados.alarmes.filter((a) => Number(a.ts) > agora);
       salvarExtras();
       for (const alarme of vencidos) {
+        if (alarme.lembrete) {
+          try {
+            const usuario = await client.users.fetch(alarme.userId);
+            await usuario.send('⏰ **Lembrete musical:** você pediu pra eu te lembrar' +
+              (alarme.pedido ? ' de ouvir **' + alarme.pedido + '**' : ' de ouvir música') +
+              '. Fala "Golem, toca ' + (alarme.pedido || 'uma que eu vou gostar') + '" no voz!');
+          } catch (_) {}
+          continue;
+        }
         const guild = client.guilds.cache.get(alarme.guildId);
         const session = guild && sessions.get(guild.id);
         if (!guild || !session) continue;
@@ -7767,6 +8691,33 @@ setInterval(async () => {
           if (canal) enviarComPrioridade(canal, '⏰ **Alarme musical de <@' + alarme.userId +
             '>!** Tocando: **' + (tracks[0] && tracks[0].title) + '**', 'importante').catch(() => {});
         } catch (e) { console.error('[ALARME]', e.message); }
+      }
+    }
+    if (extraLigado('radioPessoal')) {
+      for (const [guildId, session] of sessions.entries()) {
+        if (!session.radioPessoal || session.current || session.queue.length || !session.voiceChannelId) continue;
+        const guild = client.guilds.cache.get(guildId);
+        if (!guild) continue;
+        const rp = session.radioPessoal;
+        session.radioPessoal = null;
+        try {
+          await executarExtrasVoz(session, guild, rp.userId, rp.nome, true, true,
+            { acao: 'radioPessoal', ligado: true }, () => {});
+        } catch (_) {}
+        session.radioPessoal = rp;
+      }
+    }
+    if (extraLigado('djVerdade')) {
+      for (const [guildId, session] of sessions.entries()) {
+        if (!session.djAuto || session.current || session.queue.length || !session.voiceChannelId) continue;
+        const guild = client.guilds.cache.get(guildId);
+        if (!guild) continue;
+        session.djAuto = false; // uma por vez; religa ao enfileirar
+        try {
+          await executarExtrasVoz(session, guild, session.djUserId || client.user.id,
+            session.djNome || 'DJ', true, true, { acao: 'djVerdade' }, () => {});
+          session.djAuto = true;
+        } catch (_) { session.djAuto = true; }
       }
     }
     if (extraLigado('radio')) {
@@ -7792,6 +8743,75 @@ setInterval(async () => {
     }
   } catch (_) {}
 }, 20000);
+
+// Pedido por foto (v88): print da musica (Spotify/YouTube) no
+// #pedir-musica ou chamando o Golem -> Gemini gratuito le a imagem,
+// identifica artista/titulo e toca. Sem chave/nao identificou: avisa
+// honesto, nao inventa.
+async function identificarMusicaFoto(urlImagem) {
+  if (!GEMINI_API_KEY) return null;
+  const respImg = await fetch(urlImagem);
+  if (!respImg.ok) return null;
+  const buf = Buffer.from(await respImg.arrayBuffer());
+  if (!buf.length || buf.length > 8 * 1024 * 1024) return null;
+  const tipo = (respImg.headers.get('content-type') || 'image/png').split(';')[0];
+  const prompt = 'Esta imagem e um print de uma musica (Spotify, YouTube ou parecido). ' +
+    'Identifique artista e titulo da musica principal. Responda SOMENTE JSON ' +
+    '{"artista":"...","titulo":"..."} ou {"titulo":""} se nao der pra identificar.';
+  for (const model of GEMINI_MODELS) {
+    try {
+      const resp = await fetch(
+        'https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent',
+        { method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_API_KEY },
+          body: JSON.stringify({ contents: [{ parts: [
+            { text: prompt },
+            { inlineData: { mimeType: tipo, data: buf.toString('base64') } },
+          ] }] }) });
+      if (!resp.ok) continue;
+      const data = await resp.json();
+      const text = data.candidates?.[0]?.content?.parts?.map((part) => part.text || '').join('') || '';
+      const achada = extrairMusicaFotoTexto(text);
+      if (achada) return achada;
+    } catch (e) { console.error('[FOTO]', e.message); }
+  }
+  return null;
+}
+async function tratarPedidoFoto(message) {
+  const anexo = message.attachments && message.attachments.first
+    ? message.attachments.first() : null;
+  if (!anexo || !pedidoFotoValido(anexo)) return false;
+  const noCanalMusica = ehCanalPedirMusicaNome(message.channel.name || '');
+  const chamou = /\bgolem\b/i.test(message.content || '') ||
+    (message.mentions && message.mentions.has(client.user.id));
+  if (!noCanalMusica && !chamou) return false;
+  if (!extraLigado('pedidoFoto')) return false;
+  const status = await message.reply('📸 Olhando o print pra achar a música...').catch(() => null);
+  try {
+    const achada = await identificarMusicaFoto(anexo.url);
+    if (!achada) {
+      if (status) await status.edit('📸 Não consegui identificar a música nesse print, **' +
+        message.author.username + '**. Manda o nome que eu toco.').catch(() => {});
+      return true;
+    }
+    const s = await ensureSession(message);
+    if (!s) {
+      if (status) await status.edit('📸 Achei: **' + achada + '**. Entra num canal de voz que eu toco.').catch(() => {});
+      return true;
+    }
+    const tracks = await resolveTracks(achada);
+    const entrou = enfileirarExtras(s, message.guild, tracks.slice(0, 1),
+      message.author.id, message.author.username, false);
+    if (status) await status.edit('📸 Pelo print, **' + message.author.username +
+      '**: tocando **' + (entrou[0] && entrou[0].title) + '**').catch(() => {});
+    if (noCanalMusica) setTimeout(() => apagarComandoPedirMusica(message, client.user.id), 1500);
+    return true;
+  } catch (e) {
+    console.error('[FOTO]', e.message);
+    if (status) await status.edit('📸 Não consegui ler esse print agora. Manda o nome da música que eu toco.').catch(() => {});
+    return true;
+  }
+}
 // Executor dos extras por voz/menu. Retorna true se tratou.
 async function executarExtrasVoz(session, guild, userId, nome, chefe, donoMusica, cmd, avisar) {
   const acao = cmd.acao;
@@ -7804,7 +8824,26 @@ async function executarExtrasVoz(session, guild, userId, nome, chefe, donoMusica
     placarLive: 'placarLive', clipar: 'clipar', radio: 'radio',
     refrao: 'refrao', versao: 'versao', descoberta: 'descoberta',
     salvaSessao: 'salvaSessao', filaInteligente: 'filaInteligente',
-    crossfade: 'crossfade', musicaDoJogo: 'musicaDoJogo', modoShow: 'modoShow' };
+    crossfade: 'crossfade', musicaDoJogo: 'musicaDoJogo', modoShow: 'modoShow',
+    djVerdade: 'djVerdade', musicaFilme: 'musicaFilme', maratona: 'maratona',
+    galeraAma: 'galeraAma', perfilMusical: 'perfilMusical',
+    tocaIgualEle: 'tocaIgualEle', compatibilidade: 'compatibilidade',
+    radioPessoal: 'radioPessoal', bandaNova: 'bandaNova',
+    memoriaSessao: 'memoriaSessao', favoritasAutomaticas: 'favoritasAutomaticas',
+    dueloGosto: 'dueloGosto', galeraVoz: 'galeraVoz',
+    aniversarioMusical: 'aniversarioMusical', evolucaoGosto: 'evolucaoGosto',
+    capricha: 'capricha', descobertaSegura: 'descobertaSegura',
+    cartaSemana: 'cartaSemana', todoMundoGuardou: 'todoMundoGuardou',
+    sessaoAoVivo: 'sessaoAoVivo', voltaTempo: 'voltaTempo',
+    meConhece: 'meConhece', tituloMusical: 'tituloMusical',
+    minhaCara: 'minhaCara', semanaGenero: 'semanaGenero',
+    surpreendeDono: 'surpreendeDono', recadoMusical: 'recadoMusical',
+    cerebroHorario: 'cerebroHorario', antiRepeticao: 'antiRepeticao',
+    leSala: 'leSala', modoSala: 'modoSala', arquivoVivo: 'arquivoVivo',
+    exportarLista: 'exportarLista', importarLista: 'importarLista',
+    limparLista: 'limparLista', capitulosFila: 'capitulosFila',
+    umaDeCada: 'umaDeCada', lembreteMusical: 'lembreteMusical',
+    estatisticaServidor: 'estatisticaServidor' };
   if (!mapaExtra[acao]) return false;
   if (!extraLigado(mapaExtra[acao]) && !(acao === 'radio' && chefe && cmd.ligado === true)) {
     avisar('⚙️ **' + nome + '**, o extra **' + (EXTRAS_NOMES[mapaExtra[acao]] || acao) +
@@ -8160,6 +9199,590 @@ async function executarExtrasVoz(session, guild, userId, nome, chefe, donoMusica
         '**. Quando a fila esvaziar, ela toca sozinha nesse clima.');
       return true;
     }
+
+
+    // --- Levas perfil/gosto (v88) ---
+    const registroDe = (uid) => historicoPedidosDados.usuarios[String(uid)] || null;
+    const acharPessoa = async (textoNome) => {
+      const alvo = normalizarFala(textoNome || '');
+      if (!alvo) return null;
+      try {
+        const membros = guild.members && guild.members.cache;
+        if (membros) {
+          for (const m of membros.values()) {
+            const nomes = [m.displayName, m.user && m.user.username,
+              m.user && m.user.globalName].filter(Boolean).map(normalizarFala);
+            if (nomes.some((n) => n === alvo || n.includes(alvo) || alvo.includes(n))) {
+              return { id: m.id, nome: m.displayName || m.user.username, membro: m };
+            }
+          }
+        }
+      } catch (_) {}
+      for (const [uid, reg] of Object.entries(historicoPedidosDados.usuarios)) {
+        if (reg.nome && normalizarFala(reg.nome).includes(alvo)) {
+          return { id: uid, nome: reg.nome, membro: null };
+        }
+      }
+      return null;
+    };
+    const enfileirarConsultaGosto = async (consulta, rotulo, qtd) => {
+      const tracks = await resolveTracks(consulta);
+      const entrou = enfileirarExtras(session, guild, tracks.slice(0, qtd || 5), userId, nome, false);
+      avisar(rotulo + (entrou.length
+        ? ': ' + entrou.length + ' na fila, começa com **' + entrou[0].title + '**.'
+        : ': não achei música boa agora, tenta de novo.'));
+      return entrou;
+    };
+    if (acao === 'perfilMusical') {
+      const texto = perfilMusicalTexto(registroDe(userId), nome);
+      try {
+        const usuario = await client.users.fetch(userId);
+        await usuario.send({ content: texto });
+        avisar('🎼 **' + nome + '**, mandei seu perfil musical no seu privado, com gráfico das suas bandas mais pedidas.');
+      } catch (_) { avisar(texto); }
+      return true;
+    }
+    if (acao === 'evolucaoGosto') {
+      const texto = evolucaoGostoTexto(registroDe(userId), nome, Date.now());
+      try {
+        const usuario = await client.users.fetch(userId);
+        await usuario.send({ content: texto });
+        avisar('📈 **' + nome + '**, mandei a evolução do seu gosto no seu privado.');
+      } catch (_) { avisar(texto); }
+      return true;
+    }
+    if (acao === 'tocaIgualEle' || acao === 'compatibilidade' || acao === 'dueloGosto') {
+      const pessoa = await acharPessoa(cmd.pessoa);
+      if (!pessoa) {
+        avisar('👥 Não achei **' + (cmd.pessoa || 'essa pessoa') + '** aqui, **' + nome +
+          '**. Fala o nome do jeito que aparece no servidor.');
+        return true;
+      }
+      const regOutro = registroDe(pessoa.id);
+      if (acao === 'compatibilidade') {
+        const c = compatibilidadeGosto(registroDe(userId), regOutro);
+        avisar(c.suficiente
+          ? '💘 Compatibilidade de gosto entre **' + nome + '** e **' + pessoa.nome + '**: **' +
+            c.porcentagem + '%**' + (c.emComum.length
+              ? ' — vocês dois amam: ' + c.emComum.join(', ') + '.' : ' — quase nada em comum ainda.')
+          : '💘 Ainda não tenho registro suficiente dos dois pra calcular, **' + nome + '**. Peçam mais músicas!');
+        return true;
+      }
+      if (acao === 'tocaIgualEle') {
+        const estilo = estiloDoRegistro(regOutro, itensListaPermanente(pessoa.id));
+        if (!estilo.artistas.length) {
+          avisar('👥 Ainda não conheço o gosto de **' + pessoa.nome + '**, **' + nome + '**.');
+          return true;
+        }
+        await enfileirarConsultaGosto(
+          consultaDjVerdade(estilo, { nivel: 'normal' }, Math.floor(Date.now() / 3600000)),
+          '👥 Tocando igual ao **' + pessoa.nome + '** (' + estilo.artistas.slice(0, 3).join(', ') + ')', 5);
+        return true;
+      }
+      const mistura = misturaGostos([registroDe(userId), regOutro], 4);
+      if (!mistura.length) {
+        avisar('⚔️ Ainda não tenho registro dos dois pro duelo de gosto, **' + nome + '**.');
+        return true;
+      }
+      await enfileirarConsultaGosto(
+        mistura.map((m) => m.nome).join(' ') + ' musicas parecidas hits',
+        '⚔️ Duelo de gosto **' + nome + '** x **' + pessoa.nome + '** (' +
+          mistura.map((m) => m.nome).join(', ') + ')', 6);
+      return true;
+    }
+    if (acao === 'radioPessoal') {
+      if (cmd.ligado === false) {
+        session.radioPessoal = null;
+        avisar('📻 Rádio pessoal desligada, **' + nome + '**.');
+        return true;
+      }
+      session.radioPessoal = { userId, nome };
+      const estilo = estiloDoRegistro(registroDe(userId), itensListaPermanente(userId));
+      await enfileirarConsultaGosto(
+        consultaDjVerdade(estilo, { nivel: 'normal' },
+          Math.floor(Date.now() / 3600000) + estilo.totalPedidos),
+        '📻 Rádio pessoal de **' + nome + '** ligada — aprendo com seu registro inteiro (' +
+          estilo.totalPedidos + ' pedidos)', 5);
+      return true;
+    }
+    if (acao === 'bandaNova') {
+      const estilo = estiloDoRegistro(registroDe(userId), itensListaPermanente(userId));
+      if (!estilo.artistas.length) {
+        avisar('🆕 Pede umas músicas primeiro, **' + nome + '**, que eu aprendo seu gosto e indico banda nova no seu estilo.');
+        return true;
+      }
+      const conhecidas = estilo.artistas.map((a) => '-' + a.replace(/\s+/g, ' ')).join(' ');
+      await enfileirarConsultaGosto(
+        'bandas parecidas com ' + estilo.artistas.slice(0, 2).join(' e ') +
+          ' que voce nao conhece ' + conhecidas,
+        '🆕 Banda nova pra você, **' + nome + '** (no estilo de ' +
+          estilo.artistas.slice(0, 2).join(' e ') + ')', 3);
+      return true;
+    }
+    if (acao === 'memoriaSessao') {
+      const noite = melhorNoiteAnterior(sessoesDados, Date.now());
+      if (!noite) {
+        avisar('🌙 Ainda não tenho uma noite boa guardada, **' + nome +
+          '**. Conforme a galera ouve, eu guardo cada noite e recrio depois.');
+        return true;
+      }
+      const tracks = noite.faixas.map((f) => ({ title: f.titulo, url: f.url }));
+      const entrou = enfileirarExtras(session, guild, tracks, userId, nome, false);
+      avisar('🌙 Recriando aquela noite (**' + noite.data.split('-').reverse().join('/') +
+        '**), **' + nome + '**: ' + entrou.length + ' música(s) na fila, na ordem da noite.');
+      return true;
+    }
+    if (acao === 'favoritasAutomaticas') {
+      const bloq = Object.keys(((bloqueadasDados.usuarios || {})[String(userId)] || {}).musicas || {});
+      const favs = favoritasAutomaticasDe(registroDe(userId), bloq, 10);
+      if (!favs.length) {
+        avisar('⭐ Ainda não tenho favoritas automáticas suas, **' + nome +
+          '**: são as que você mais pede e nunca pula/bloqueia.');
+        return true;
+      }
+      const entrou = enfileirarExtras(session, guild,
+        favs.map((f) => ({ title: f.titulo, url: f.url })), userId, nome, false);
+      avisar('⭐ Suas favoritas automáticas, **' + nome + '** (mais pedidas, nunca puladas): ' +
+        entrou.length + ' na fila.');
+      return true;
+    }
+    if (acao === 'galeraVoz') {
+      const canalVoz = session.voiceChannelId && guild.channels.cache.get(session.voiceChannelId);
+      const presentes = canalVoz && canalVoz.members
+        ? [...canalVoz.members.values()].filter((m) => !m.user.bot) : [];
+      const registros = presentes.map((m) => registroDe(m.id)).filter(Boolean);
+      const mistura = misturaGostos(registros, 5);
+      if (!mistura.length) {
+        avisar('🎧 Ainda não conheço o gosto de quem está no voz, **' + nome + '**.');
+        return true;
+      }
+      await enfileirarConsultaGosto(
+        mistura.map((m) => m.nome).join(' ') + ' musicas parecidas hits',
+        '🎧 Tocando para a galera que está aqui (' + presentes.length +
+          ' no voz; gosto de todos: ' + mistura.map((m) => m.nome).join(', ') + ')', 6);
+      return true;
+    }
+    if (acao === 'aniversarioMusical') {
+      const primeira = primeiraMusicaRegistro(registroDe(userId));
+      let entrouEm = null;
+      try {
+        const membro = guild.members.cache.get(String(userId));
+        if (membro && membro.joinedAt) entrouEm = membro.joinedAt;
+      } catch (_) {}
+      if (!primeira) {
+        avisar('🎂 Ainda não tenho sua primeira música no registro, **' + nome +
+          '**. Pede uma que ela fica guardada pra sempre.');
+        return true;
+      }
+      const hojeAniv = ehAniversarioEntrada(entrouEm, Date.now());
+      const entrou = enfileirarExtras(session, guild,
+        [{ title: primeira.titulo, url: primeira.url }], userId, nome, false);
+      avisar((hojeAniv ? '🎂🎉 **Hoje é seu aniversário no servidor, ' + nome + '!** '
+          : '🎂 **' + nome + '**, ')
+        + 'Sua primeira música aqui foi **' + primeira.titulo + '** (' +
+        new Date(primeira.quando).toLocaleDateString('pt-BR') + ') — ' +
+        (entrou.length ? 'tocando ela de novo!' : 'não consegui pôr na fila agora.'));
+      return true;
+    }
+
+    if (acao === 'capricha') {
+      const canalVoz = session.voiceChannelId && guild.channels.cache.get(session.voiceChannelId);
+      const presentes = canalVoz && canalVoz.members
+        ? [...canalVoz.members.values()].filter((m) => !m.user.bot) : [];
+      const registros = presentes.length
+        ? presentes.map((m) => registroDe(m.id)).filter(Boolean)
+        : [registroDe(userId)].filter(Boolean);
+      const mistura = misturaGostos(registros, 5);
+      const energia = energiaCanal({ pessoasVoz: presentes.length,
+        tocadasRecentes: (session.historico || []).length,
+        tamanhoFila: session.queue.length, pedidosRecentes: session.queue.length });
+      const consulta = mistura.length
+        ? mistura.map((m) => m.nome).join(' ') + ' musicas parecidas ' +
+          (energia.nivel === 'animado' ? 'hits animados energia festa'
+            : energia.nivel === 'esfriou' ? 'acustico relaxante classicos' : 'hits boas')
+        : consultaDjVerdade(estiloDoRegistro(registroDe(userId), itensListaPermanente(userId)), energia, Date.now());
+      const guardadas = maisGuardadasServidor(listaPermanenteDados, 3);
+      const entrouGuardadas = enfileirarExtras(session, guild,
+        guardadas.map((g) => ({ title: g.titulo, url: g.url })), userId, nome, false);
+      const tracks = await resolveTracks(consulta);
+      const entrou = enfileirarExtras(session, guild, tracks.slice(0, 7), userId, nome, false);
+      avisar('✨ **Caprichando, ' + nome + '!** Melhor fila com tudo que sei da galera' +
+        (mistura.length ? ' (' + mistura.map((m) => m.nome).join(', ') + ')' : '') +
+        ', canal ' + energia.nivel + ': ' + (entrouGuardadas.length + entrou.length) +
+        ' música(s) na fila.');
+      return true;
+    }
+    if (acao === 'descobertaSegura') {
+      const favs = favoritasAutomaticasDe(registroDe(userId), [], 10);
+      const estilo = estiloDoRegistro(registroDe(userId), itensListaPermanente(userId));
+      const novas = estilo.artistas.length
+        ? await resolveTracks('bandas parecidas com ' + estilo.artistas.slice(0, 2).join(' e ') + ' que voce nao conhece')
+        : [];
+      const conhecidas = favs.map((f) => ({ title: f.titulo, url: f.url }));
+      const fila = intercalarDescobertaSegura(conhecidas, novas.slice(0, 2));
+      if (!fila.length) {
+        avisar('🧭 Pede umas músicas primeiro, **' + nome + '**, que eu monto a descoberta segura no seu gosto.');
+        return true;
+      }
+      const entrou = enfileirarExtras(session, guild, fila, userId, nome, false);
+      avisar('🧭 Descoberta segura, **' + nome + '**: uma nova a cada cinco conhecidas — ' +
+        entrou.length + ' na fila.');
+      return true;
+    }
+    if (acao === 'cartaSemana') {
+      const texto = cartaSemanaTexto(registroDe(userId), nome, Date.now());
+      try {
+        const usuario = await client.users.fetch(userId);
+        await usuario.send({ content: texto });
+        avisar('💌 **' + nome + '**, sua carta da semana foi pro seu privado.');
+      } catch (_) { avisar(texto); }
+      return true;
+    }
+    if (acao === 'todoMundoGuardou') {
+      const top = maisGuardadaSemana(listaPermanenteDados, Date.now())
+        || (maisGuardadasServidor(listaPermanenteDados, 1)[0] || null);
+      if (!top) {
+        avisar('📌 Ninguém guardou música ainda, **' + nome + '**. Guarda com o ➕ no painel!');
+        return true;
+      }
+      const entrou = enfileirarExtras(session, guild,
+        [{ title: top.titulo, url: top.url }], userId, nome, false);
+      avisar('📌 A que todo mundo guardou' +
+        (top.pessoas ? ' (' + top.pessoas + ' pessoa(s) essa semana)' : '') +
+        ': **' + top.titulo + '**' + (entrou.length ? ' — na fila!' : '.'));
+      return true;
+    }
+    if (acao === 'sessaoAoVivo') {
+      session.sessaoAoVivo = cmd.ligado !== false;
+      avisar(session.sessaoAoVivo
+        ? '🎤 **Sessão ao vivo ligada, ' + nome + '!** Vou anunciar cada próxima música com contagem, tipo show.'
+        : '🎤 Sessão ao vivo desligada, **' + nome + '**.');
+      if (session.sessaoAoVivo && session.queue[0]) {
+        avisar('🎤 E a próxima é... **' + session.queue[0].title + '**! Contagem: 3... 2... 1...');
+      }
+      return true;
+    }
+    if (acao === 'voltaTempo') {
+      const epoca = epocaQueMaisPedia(registroDe(userId));
+      if (!epoca || !epoca.musicas.length) {
+        avisar('⏳ Seu registro ainda é novo, **' + nome + '**: conforme você pede, guardo a época de cada música pra voltar no tempo depois.');
+        return true;
+      }
+      const entrou = enfileirarExtras(session, guild,
+        epoca.musicas.map((m) => ({ title: m.titulo, url: m.url })), userId, nome, false);
+      const [ano, mes] = epoca.anoMes.split('-');
+      avisar('⏳ Voltando no tempo, **' + nome + '**: só músicas da sua época de ouro (' +
+        mes + '/' + ano + ', ' + epoca.pedidos + ' pedidos) — ' + entrou.length + ' na fila.');
+      return true;
+    }
+
+    if (acao === 'meConhece') {
+      avisar(fraseMeConhece(registroDe(userId), nome));
+      return true;
+    }
+    if (acao === 'tituloMusical') {
+      const t = tituloMusicalDe(registroDe(userId));
+      avisar('🏅 **' + nome + '**, seu título musical é **' + t.titulo + '**' +
+        (t.totalPedidos ? ' (' + t.totalPedidos + ' pedidos, ' + t.variedade + ' bandas).' : '.'));
+      return true;
+    }
+    if (acao === 'minhaCara') {
+      const estilo = estiloDoRegistro(registroDe(userId), itensListaPermanente(userId));
+      if (!estilo.artistas.length) {
+        avisar('🎯 Ainda não sei sua cara musical, **' + nome + '**: pede umas músicas que eu aprendo.');
+        return true;
+      }
+      await enfileirarConsultaGosto(
+        estilo.artistas.slice(0, 2).join(' ') + ' maior sucesso hits',
+        '🎯 A sua cara, **' + nome + '** (' + estilo.artistas.slice(0, 2).join(' + ') +
+          ', pelo seu registro inteiro)', 3);
+      return true;
+    }
+    if (acao === 'semanaGenero') {
+      const genero = cmd.genero || generoDaSemanaAtual(Date.now());
+      const tracks = await resolveTracks(consultaGenero(genero));
+      const mistura = misturaGostos([registroDe(userId)], 2);
+      const doGosto = mistura.length
+        ? await resolveTracks(mistura.map((m) => m.nome).join(' ') + ' hits') : [];
+      const fila = intercalarDescobertaSegura(
+        tracks.slice(0, 10), doGosto.slice(0, 2));
+      const entrou = enfileirarExtras(session, guild, fila, userId, nome, false);
+      avisar('📅 Semana do **' + genero + '**, **' + nome + '**: gênero da semana ' +
+        'misturado na fila com o seu gosto — ' + entrou.length + ' música(s).');
+      return true;
+    }
+    if (acao === 'surpreendeDono') {
+      const dono = await acharPessoa('golem sinistro') || await acharPessoa('ivan');
+      const regDono = dono ? registroDe(dono.id) : null;
+      const estilo = estiloDoRegistro(regDono, dono ? itensListaPermanente(dono.id) : []);
+      const consulta = estilo.artistas.length
+        ? estilo.artistas.slice(0, 3).join(' ') + ' hits animados abertura'
+        : 'rock hits animados abertura de live';
+      await enfileirarConsultaGosto(consulta,
+        '👑 Surpreendendo o dono pra abrir a live' +
+        (estilo.artistas.length ? ' (gosto dele: ' + estilo.artistas.slice(0, 3).join(', ') + ')' : ''), 6);
+      return true;
+    }
+    if (acao === 'recadoMusical') {
+      if (!cmd.pessoa || !cmd.pedido) {
+        avisar('💌 Fala assim, **' + nome + '**: "Golem, recado musical pro Ivan quando ele entrar toca Linkin Park".');
+        return true;
+      }
+      const pessoa = await acharPessoa(cmd.pessoa);
+      if (!pessoa) {
+        avisar('💌 Não achei **' + cmd.pessoa + '** aqui, **' + nome + '**.');
+        return true;
+      }
+      recadosDados = normalizarRecados({ recados: [...recadosDados.recados,
+        { paraId: pessoa.id, paraNome: pessoa.nome, deId: userId, deNome: nome,
+          pedido: cmd.pedido, criadoEm: Date.now() }] });
+      persistirRecados();
+      avisar('💌 Recado musical guardado, **' + nome + '**: quando **' + pessoa.nome +
+        '** entrar no voz, toca **' + cmd.pedido + '**.');
+      return true;
+    }
+
+    if (acao === 'cerebroHorario') {
+      const cerebro = cerebroHorario(new Date().getHours());
+      const estilo = estiloDoRegistro(registroDe(userId), itensListaPermanente(userId));
+      const consulta = (estilo.artistas.slice(0, 2).join(' ') + ' ' + cerebro.clima).trim();
+      await enfileirarConsultaGosto(consulta,
+        '🧠 Cérebro musical: é ' + cerebro.periodo + ', clima ' + cerebro.clima +
+        (estilo.artistas.length ? ', no seu estilo (' + estilo.artistas.slice(0, 2).join(', ') + ')' : ''), 5);
+      return true;
+    }
+    if (acao === 'antiRepeticao') {
+      session.antiRepeticao = cmd.ligado !== false;
+      avisar(session.antiRepeticao
+        ? '🔀 Anti-repetição inteligente LIGADA, **' + nome + '**: alterno banda, época e idioma pra não enjoar.'
+        : '🔀 Anti-repetição inteligente desligada, **' + nome + '**.');
+      return true;
+    }
+    if (acao === 'leSala') {
+      const canalVoz = session.voiceChannelId && guild.channels.cache.get(session.voiceChannelId);
+      const presentes = canalVoz && canalVoz.members
+        ? [...canalVoz.members.values()].filter((m) => !m.user.bot).length : 0;
+      const energia = energiaCanal({ pessoasVoz: presentes,
+        tocadasRecentes: (session.historico || []).length,
+        tamanhoFila: session.queue.length, pedidosRecentes: session.queue.length });
+      avisar(textoLeSala({ pessoasNoVoz: presentes, energia,
+        tamanhoFila: session.queue.length, hora: new Date().getHours(),
+        modoSala: session.modoSala || '',
+        proxima: session.queue[0] && session.queue[0].title }));
+      return true;
+    }
+    if (acao === 'modoSala') {
+      const modo = cmd.modo || 'festa';
+      if (cmd.ligado === false) {
+        if (session.modoSala === modo) session.modoSala = null;
+        if (modo === 'live') session.modoLive = false;
+        avisar('🎉 Modo **' + modo + '** desligado, **' + nome + '**.');
+        return true;
+      }
+      session.modoSala = modo;
+      if (modo === 'festa') {
+        session.volume = Math.max(session.volume || 100, 130);
+        aplicarVolume(session);
+        const tracks = await resolveTracks('hits animados festa energia');
+        enfileirarExtras(session, guild, tracks.slice(0, 5), userId, nome, false);
+        avisar('🎉 **Modo festa ligado, ' + nome + '!** Volume pra cima e fila animada.');
+      } else if (modo === 'conversa') {
+        session.volume = Math.min(session.volume || 100, 50);
+        aplicarVolume(session);
+        avisar('💬 **Modo conversa ligado, ' + nome + ':** música baixinha de fundo pra galera conversar.');
+      } else {
+        session.modoLive = true;
+        avisar('🔴 **Modo live ligado, ' + nome + ':** a música abaixa sozinha quando o dono fala.');
+      }
+      enviarPainelMusica(session, session.current);
+      return true;
+    }
+    if (acao === 'arquivoVivo') {
+      avisar(arquivoVivoTexto(sessoesDados, cmd.quando || 'hoje', Date.now()));
+      return true;
+    }
+    if (acao === 'exportarLista') {
+      const itens = itensListaPermanente(userId);
+      if (!itens.length) {
+        avisar('📤 Sua lista permanente está vazia, **' + nome + '**: guarda com o ➕ no painel.');
+        return true;
+      }
+      try {
+        const usuario = await client.users.fetch(userId);
+        await usuario.send({ content: '📤 Sua lista permanente em arquivo, **' + nome + '** (' +
+            itens.length + ' música(s)):',
+          files: [{ attachment: Buffer.from(exportarListaTexto(itens, nome), 'utf8'),
+            name: 'minha-lista-golem.txt' }] });
+        avisar('📤 **' + nome + '**, exportei sua lista em arquivo e mandei no seu privado.');
+      } catch (_) {
+        avisar('📤 Não consegui mandar o arquivo no seu privado, **' + nome + '** (DM fechada?).');
+      }
+      return true;
+    }
+
+    if (acao === 'importarLista') {
+      if (!cmd.pedido || !/^https?:\/\//.test(cmd.pedido)) {
+        avisar('📥 Manda o link da playlist, **' + nome + '**: "Golem, importa essa playlist pra minha lista <link>".');
+        return true;
+      }
+      const tracks = await resolveTracks(cmd.pedido);
+      if (!tracks.length) {
+        avisar('📥 Não consegui ler essa playlist, **' + nome + '**.');
+        return true;
+      }
+      let dados = listaPermanenteDados, importadas = 0;
+      for (const t of tracks.slice(0, 100)) {
+        const r = adicionarItemLista(dados, userId,
+          { url: t.url, titulo: t.title, thumbnail: t.thumbnail || null,
+            guardadoPorNome: nome }, Date.now());
+        if (r.ok) { dados = r.dados; importadas++; }
+      }
+      listaPermanenteDados = dados;
+      persistirListaPermanente();
+      avisar('📥 Importei **' + importadas + '** música(s) da playlist pra sua lista permanente, **' + nome + '**.');
+      return true;
+    }
+    if (acao === 'limparLista') {
+      const atual = listaDoUsuario(listaPermanenteDados, userId);
+      const resultado = limparListaItens(atual.itens || []);
+      const usuarios = { ...(listaPermanenteDados.usuarios || {}) };
+      usuarios[String(userId)] = { ...atual, itens: resultado.itens };
+      listaPermanenteDados = normalizarDadosLista({ usuarios });
+      persistirListaPermanente();
+      avisar('🧹 Lista limpa, **' + nome + '**: tirei ' + resultado.duplicadas +
+        ' duplicada(s) e ' + resultado.foraDoAr + ' fora do ar. Sobraram ' +
+        resultado.itens.length + ' música(s).');
+      return true;
+    }
+    if (acao === 'capitulosFila') {
+      const capitulos = capitulosDaFila(session.queue);
+      avisar(capitulos.length
+        ? '📖 **Fila com capítulos:**\n' + capitulos.map((c) =>
+            'Capítulo ' + c.numero + ' — **' + c.banda + '** (' + c.quantidade +
+            ' música(s), começa com ' + c.primeira + ')').join('\n')
+        : '📖 Fila vazia, **' + nome + '**: pede umas músicas que eu divido em capítulos.');
+      return true;
+    }
+    if (acao === 'umaDeCada') {
+      const resultado = umaDeCadaBanda(session.queue);
+      session.queue = resultado.fila;
+      saveQueueState(guild.id);
+      enviarPainelMusica(session, session.current);
+      avisar('🎸 Só uma de cada banda, **' + nome + '**: tirei ' + resultado.removidas +
+        ' repetida(s) da fila. Sobraram ' + resultado.fila.length + '.');
+      return true;
+    }
+    if (acao === 'lembreteMusical') {
+      const ts = parseAlarmeVoz(cmd.texto || 'daqui a 60 minutos', Date.now())
+        || (Date.now() + 60 * 60 * 1000);
+      extrasDados.alarmes.push({ ts, pedido: cmd.pedido || '', guildId: guild.id,
+        userId, nome, lembrete: true });
+      salvarExtras();
+      avisar('⏰ Lembrete musical marcado, **' + nome + '**: te chamo no privado ' +
+        new Date(ts).toLocaleString('pt-BR') +
+        (cmd.pedido ? ' pra ouvir **' + cmd.pedido + '**.' : '.'));
+      return true;
+    }
+    if (acao === 'estatisticaServidor') {
+      avisar(estatisticaServidorTexto(historicoPedidosDados, listaPermanenteDados));
+      return true;
+    }
+    if (acao === 'djVerdade') {
+      if (typeof cmd.ligado === 'boolean') {
+        session.djAuto = cmd.ligado;
+        session.djUserId = userId; session.djNome = nome;
+        avisar('🎧 **DJ de verdade ' + (cmd.ligado ? 'LIGADO' : 'DESLIGADO') + '**, **' + nome +
+          '**. ' + (cmd.ligado
+            ? 'Leio a energia do canal e o estilo de quem pede: animado eu subo o ritmo, esfriou eu troco o estilo.'
+            : 'Volto a só tocar o que pedirem.'));
+        if (!cmd.ligado) return true;
+      }
+      const agora = Date.now();
+      const historicoPessoa = (session.historico || []).filter((h) => h.pedidoPor === userId);
+      const registro = historicoPedidosDados.usuarios[String(userId)] || null;
+      const estilo = estiloDoRegistro(registro, itensListaPermanente(userId));
+      if (!estilo.artistas.length) {
+        const estiloSessao = estiloDaPessoa(itensListaPermanente(userId), historicoPessoa);
+        estilo.artistas = estiloSessao.artistas;
+      }
+      const pessoasVoz = session.voiceChannelId && guild.channels.cache.get(session.voiceChannelId)
+        ? guild.channels.cache.get(session.voiceChannelId).members.filter((m) => !m.user.bot).size : 1;
+      const energia = energiaCanal({ pessoasVoz,
+        tocadasRecentes: (session.historico || []).filter((h) => !h.tocadaEm || agora - Number(h.tocadaEm) < 30 * 60000).length,
+        tamanhoFila: session.queue.length,
+        pedidosRecentes: historicoPessoa.length });
+      const consulta = consultaDjVerdade(estilo, energia,
+        Math.floor(Date.now() / 3600000) + estilo.totalPedidos);
+      const candidatas = await resolveTracks(consulta);
+      const recentesRegistro = registro
+        ? Object.entries(registro.musicas || {})
+            .sort((a, b) => b[1].ultimaVez - a[1].ultimaVez).slice(0, 15).map(([url]) => url)
+        : [];
+      const recentes = [session.current && session.current.url,
+        ...(session.historico || []).slice(0, 10).map((h) => h.url),
+        ...recentesRegistro].filter(Boolean);
+      const bloqueadasUrls = ((bloqueadasDados.usuarios[String(userId)] || {}).itens || []).map((i) => i.url);
+      let escolhida = escolherDjVerdade(candidatas, recentes, bloqueadas);
+      if (extraLigado('antiRepeticao') && session.antiRepeticao !== false) {
+        const alt = escolherAntiRepeticao(
+          candidatas.filter((c) => !recentes.includes(c.url) &&
+            !musicaBloqueada(bloqueadasDados, userId, c.url)),
+          [session.current, ...(session.historico || [])].filter(Boolean));
+        if (alt) escolhida = alt;
+      }
+      if (!escolhida) { avisar('🎧 Não achei uma boa pra você agora, **' + nome + '**.'); return true; }
+      const entrou = enfileirarExtras(session, guild, [escolhida], userId, nome, false);
+      avisar('🎧 DJ de verdade pra **' + nome + '**: **' + (entrou[0] && entrou[0].title) + '**' +
+        (estilo.artistas.length ? ' — li seu estilo (' + estilo.artistas.slice(0, 3).join(', ') + ')' : ' — ainda aprendendo seu estilo, guarda umas na lista') +
+        ' (' + estilo.totalPedidos + ' pedidos no seu registro); canal ' + energia.nivel + (energia.nivel === 'animado' ? ', subi o ritmo.' : energia.nivel === 'esfriou' ? ', troquei o estilo pra esquentar.' : '.'));
+      return true;
+    }
+    if (acao === 'musicaFilme') {
+      if (!cmd.pedido) { avisar('🎬 Fala o nome do filme/série, **' + nome + '**: "Golem, toca a do filme Homem de Ferro".'); return true; }
+      const tracks = await resolveTracks(consultaFilme(cmd.pedido));
+      const entrou = enfileirarExtras(session, guild, tracks.slice(0, 3), userId, nome, false);
+      avisar('🎬 Trilha de **' + cmd.pedido + '** pra **' + nome + '**: **' + (entrou[0] && entrou[0].title) + '**');
+      return true;
+    }
+    if (acao === 'maratona') {
+      if (!cmd.pedido) { avisar('🏃 Fala de quem é a maratona, **' + nome + '**: "Golem, maratona Linkin Park".'); return true; }
+      let tracks = [];
+      try {
+        const data = await runYtDlpJson(['--flat-playlist', '--dump-single-json', '--no-warnings',
+          '--playlist-end', '20', 'ytsearch20:' + consultaMaratona(cmd.pedido)], 90000);
+        const vistos = new Set();
+        for (const e of (data.entries || [])) {
+          if (!e || !e.id || vistos.has(e.id)) continue;
+          vistos.add(e.id);
+          tracks.push({ title: e.title || 'Sem titulo',
+            url: 'https://www.youtube.com/watch?v=' + e.id,
+            duration: Number(e.duration) || null,
+            thumbnail: e.thumbnail || thumbYouTube('https://www.youtube.com/watch?v=' + e.id) });
+        }
+      } catch (_) {}
+      if (!tracks.length) tracks = await resolveTracks(consultaMaratona(cmd.pedido));
+      const entrou = enfileirarExtras(session, guild, tracks.slice(0, 20), userId, nome, false);
+      avisar('🏃 **Maratona ' + cmd.pedido + '** montada pra **' + nome + '**: **' + entrou.length +
+        ' álbum(ns)/faixa(s)** na fila, um atrás do outro. Pra parar, fala "Golem, para".');
+      return true;
+    }
+    if (acao === 'galeraAma') {
+      const top = maisGuardadasServidor(listaPermanenteDados, 10)
+        .filter((i) => !musicaBloqueada(bloqueadasDados, userId, i.url) &&
+          !musicaBloqueada(bloqueadasDados, userId, i.tocarUrl));
+      if (!top.length) {
+        avisar('❤️ Ainda não tem música guardada nas listas da galera, **' + nome + '**. Guarda com "Golem, guarda essa" que eu monto.');
+        return true;
+      }
+      const tracks = [];
+      for (const item of top) {
+        try { tracks.push(...(await resolveTracks(item.tocarUrl || item.url)).slice(0, 1)); } catch (_) {}
+      }
+      const entrou = enfileirarExtras(session, guild, tracks, userId, nome, false);
+      avisar('❤️ **Só as que a galera ama** pra **' + nome + '**: ' + entrou.length +
+        ' música(s) mais guardadas do servidor na fila. Começa com **' + (entrou[0] && entrou[0].title) + '**');
+      return true;
+    }
   } catch (e) {
     console.error('[EXTRAS]', acao, e && e.message);
     avisar('⚙️ Não consegui fazer isso agora, **' + nome + '**: ' + (e && e.message));
@@ -8168,14 +9791,20 @@ async function executarExtrasVoz(session, guild, userId, nome, chefe, donoMusica
   return false;
 }
 function payloadExtrasToggles() {
-  const opcoes = Object.keys(EXTRAS_PADRAO).slice(0, 25).map((k) => ({
+  const chaves = Object.keys(EXTRAS_PADRAO);
+  const opcao = (k) => ({
     label: (EXTRAS_NOMES[k] || k).slice(0, 100), value: k,
     description: extraLigado(k) ? 'LIGADO — clica pra desligar' : 'DESLIGADO — clica pra ligar',
-  }));
+  });
+  const linhas = [];
+  for (let i = 0; i < chaves.length; i += 25) {
+    linhas.push(new ActionRowBuilder().addComponents(
+      new StringSelectMenuBuilder().setCustomId(i === 0 ? 'mus_extras' : 'mus_extras2')
+        .setPlaceholder('Extras ' + (i + 1) + '–' + Math.min(i + 25, chaves.length) + ' — ligar/desligar')
+        .addOptions(chaves.slice(i, i + 25).map(opcao))));
+  }
   return { content: '⚙️ **Extras ligar/desligar** (só chefes mexem; só você vê):',
-    components: [new ActionRowBuilder().addComponents(
-      new StringSelectMenuBuilder().setCustomId('mus_extras')
-        .setPlaceholder('Escolhe um extra pra ligar/desligar').addOptions(opcoes))] };
+    components: linhas };
 }
 
 
@@ -8197,7 +9826,7 @@ async function executarComandoVoz(session, guild, userId, cmd) {
         return;
       }
       tracks.forEach((t) => { t.pedidoPor = userId; t.pedidoPorNome = nome; });
-      registrarPedido(userId, nome);
+      registrarPedido(userId, nome, tracks);
       const estavaParado = !session.current && !session.queue.length;
       if (cmd.depois && session.current) {
         session.queue = [...tracks, ...session.queue]; // agenda: depois da atual
@@ -8220,7 +9849,7 @@ async function executarComandoVoz(session, guild, userId, cmd) {
         .filter((t) => !musicaBloqueada(bloqueadasDados, userId, t.url));
       if (!tracks.length) throw new Error('nada');
       tracks.forEach((t) => { t.pedidoPor = userId; t.pedidoPorNome = nome; });
-      registrarPedido(userId, nome);
+      registrarPedido(userId, nome, tracks);
       const estavaParado = !session.current && !session.queue.length;
       session.queue.push(...tracks);
       saveQueueState(guild.id);
@@ -8252,7 +9881,7 @@ async function executarComandoVoz(session, guild, userId, cmd) {
       const faixa = await buscarParecida(ultima);
       if (!faixa || musicaBloqueada(bloqueadasDados, userId, faixa.url)) throw new Error('nada');
       faixa.pedidoPor = userId; faixa.pedidoPorNome = nome;
-      registrarPedido(userId, nome);
+      registrarPedido(userId, nome, tracks);
       const estavaParado = !session.current && !session.queue.length;
       session.queue.push(faixa);
       saveQueueState(guild.id);
@@ -8275,7 +9904,7 @@ async function executarComandoVoz(session, guild, userId, cmd) {
     }
     const faixa = { title: ultima.title, url: ultima.url, duration: ultima.duration || null,
       thumbnail: ultima.thumbnail || null, pedidoPor: userId, pedidoPorNome: nome };
-    registrarPedido(userId, nome);
+    registrarPedido(userId, nome, faixa);
     const estavaParado = !session.current && !session.queue.length;
     session.queue.push(faixa);
     saveQueueState(guild.id);
@@ -8326,6 +9955,21 @@ async function executarComandoVoz(session, guild, userId, cmd) {
       '⏳ "contagem de 5 minutos" (chefes) • ❓ "adivinha a musica" (jogo c/ placar)',
       '🎸 "batalha Linkin Park contra AC/DC" • 📅 "musica do dia" • ✂️ "clipa esse momento"',
       '🏆 "placar da live" • 📻 "liga a radio" (programacao por horario, chefes)',
+      '🎧 "toca uma que eu vou gostar / escolhe pra mim" (DJ de verdade) • 🎬 "toca a do filme X" • 🏃 "maratona Linkin Park" • ❤️ "so as que a galera ama" • 📸 manda print da musica no #pedir-musica',
+      '🎼 "qual e o meu estilo?" (perfil no privado) • 👥 "toca igual ao Ivan" • 💘 "compatibilidade com o Ivan"',
+      '📻 "liga minha radio pessoal" • 🆕 "me indica uma banda nova" • 🌙 "toca igual aquela noite"',
+      '⭐ "minhas favoritas automaticas" • ⚔️ "duelo de gosto com o Ivan" • 🎧 "toca pra galera que ta aqui"',
+      '🎂 "meu aniversario musical" • 📈 "o que eu ouvia ano passado?" • ✨ "capricha" (melhor fila)',
+      '🧭 "descoberta segura" • 💌 "carta da semana" • 📌 "toca a que todo mundo guardou"',
+      '🎤 "sessao ao vivo" • ⏳ "volta no tempo" (suas musicas da sua epoca de ouro)',
+      '🪞 "me conhece" • 🏅 "meu titulo musical" • 🎯 "toca a minha cara" • 📅 "semana do rock"',
+      '👑 "surpreende o dono" • 💌 "recado musical pro Ivan quando ele entrar toca X"',
+      '🧠 "cerebro musical" • 🔀 "liga a anti repeticao" • 👀 "le a sala"',
+      '🎉 "modo festa" / 💬 "modo conversa" / 🔴 "modo live" • 🗂️ "o que tocou ontem a noite?"',
+      '📤 "exporta minha lista" (arquivo no privado)',
+      '📥 "importa essa playlist pra minha lista <link>" • 🧹 "limpa minha lista"',
+      '📖 "capitulos da fila" • 🎸 "so uma de cada banda" • 📊 "estatistica do servidor"',
+      '⏰ "me lembra de ouvir X amanha" • 🌈 "toca algo pra chorar/treinar/dirigir"',
       '🎯 "toca no refrao" • 🎸 "toca essa ao vivo/acustica" • 🔭 "algo que eu nunca ouvi"',
       '🔭 "so lancamentos" / "so classicos dos anos 2000" • 💾 "salva essa sessao"',
       '🧠 "liga a fila inteligente" (revezamento, chefes) • 🎚️ "liga o crossfade" (chefes)',
@@ -8392,7 +10036,7 @@ async function executarComandoVoz(session, guild, userId, cmd) {
     persistirListaPermanente();
     if (!tracks.length) { avisar('🎙️ Nao consegui ler sua lista agora, **' + nome + '**.'); return; }
     tracks.forEach((t) => { t.pedidoPor = userId; t.pedidoPorNome = nome; });
-    registrarPedido(userId, nome);
+    registrarPedido(userId, nome, faixa);
     const estavaParado = !session.current && !session.queue.length;
     session.queue.push(...tracks);
     saveQueueState(guild.id);
@@ -8407,7 +10051,7 @@ async function executarComandoVoz(session, guild, userId, cmd) {
       const faixa = await buscarParecida(session.current);
       if (!faixa) { avisar('✨ Nao achei uma parecida boa agora.'); return; }
       faixa.pedidoPor = userId; faixa.pedidoPorNome = nome;
-      registrarPedido(userId, nome);
+      registrarPedido(userId, nome, faixa);
       session.queue.push(faixa);
       saveQueueState(guild.id);
       enviarPainelMusica(session, session.current);
@@ -8494,7 +10138,7 @@ async function executarComandoVoz(session, guild, userId, cmd) {
     try {
       const tracks = await resolveTracks(cmd.pedido);
       tracks.forEach((t) => { t.pedidoPor = userId; t.pedidoPorNome = nome; });
-      registrarPedido(userId, nome);
+      registrarPedido(userId, nome, tracks);
       if (session.current && !donoMusica) {
         session.queue = [...tracks, ...session.queue];
         saveQueueState(guild.id);
@@ -8550,7 +10194,8 @@ async function executarComandoVoz(session, guild, userId, cmd) {
       const lista = rankingPedidos(rankingPedidosDados, Date.now());
       textoDm = lista.length
         ? '🎵 **Ranking da galera — quem mais pediu na semana**\n' +
-          lista.map((x, i) => (i + 1) + '. **' + (x.nome || x.userId) + '** — ' + x.total + ' pedido(s)').join('\n')
+          lista.map((x, i) => (i + 1) + '. **' + (x.nome || x.userId) + '** — ' + x.total + ' pedido(s)' +
+            (extraLigado('tituloMusical') ? ' • ' + tituloMusicalDe(historicoPedidosDados.usuarios[String(x.userId)]).titulo : '')).join('\n')
         : '🎵 Ninguem pediu musica essa semana ainda.';
     } else {
       textoDm = (session.current ? '🎵 Tocando: **' + session.current.title + '**\n' : '⏹️ Nada tocando agora.\n') +
@@ -8662,7 +10307,7 @@ async function procurarPorTrechoCantado(session, guild, userId, texto) {
     if (!tracks.length) throw new Error('nada');
     const faixa = tracks[0];
     faixa.pedidoPor = userId; faixa.pedidoPorNome = nome;
-    registrarPedido(userId, nome);
+    registrarPedido(userId, nome, faixa);
     const estavaParado = !session.current && !session.queue.length;
     session.queue.push(faixa);
     saveQueueState(guild.id);
@@ -8800,6 +10445,8 @@ function menuMusica() {
         { label: 'Quem está ouvindo', value: 'quem_ouvindo', emoji: '👂', description: 'Lista de quem está no canal de voz' },
         { label: 'Adivinha a música', value: 'adivinha', emoji: '❓', description: 'Toca 5s e a galera chuta, com placar' },
         { label: 'Rádio do servidor', value: 'radio', emoji: '📻', description: 'Programação por horário (chefes ligam)' },
+        { label: 'DJ de verdade', value: 'dj_verdade', emoji: '🎧', description: 'Escolhe pelo seu estilo e energia do canal' },
+        { label: 'Só as que a galera ama', value: 'galera_ama', emoji: '❤️', description: 'Mais guardadas do servidor na fila' },
         { label: 'Extras ligar/desligar', value: 'extras', emoji: '⚙️', description: 'Liga/desliga cada extra (só chefes)' },
         { label: 'Ajuda / comandos', value: 'ajuda', emoji: '❓', description: 'O que dá pra pedir pro Golem' },
       ),
@@ -8907,9 +10554,30 @@ function detalheErroPainel(e) {
 }
 function enviarPainelMusica(session, track, opcoes) {
   if (!session || !session.textChannel) return Promise.resolve(null);
-  session.painelFila = (session.painelFila || Promise.resolve())
-    .then(() => atualizarPainelMusica(session, track, opcoes))
-    .catch((e) => { console.error('[PAINEL]', detalheErroPainel(e)); return null; });
+  // CORRECAO v88 (painel nao atualizava nome/foto): antes cada chamada
+  // entrava numa fila serial capturando a musica DAQUELE momento; as
+  // edicoes de progresso (20s) ficavam na frente da troca de musica e o
+  // painel mostrava a musica velha. Agora coalesce: no maximo UMA
+  // atualizacao pendente, sempre com a musica ATUAL da sessao na hora de
+  // executar, e troca de musica fura a fila de progresso.
+  const novaMusica = !!(opcoes && opcoes.novaMusica) ||
+    painelPrecisaTrocar(session.painelTrackUrl, (track || session.current || {}).url);
+  session.painelPendente = { novaMusica: novaMusica || !!(session.painelPendente && session.painelPendente.novaMusica) };
+  if (session.painelRodando) return session.painelFila || Promise.resolve(null);
+  session.painelRodando = true;
+  session.painelFila = (async () => {
+    try {
+      while (session.painelPendente) {
+        const pendente = session.painelPendente;
+        session.painelPendente = null;
+        const atual = session.current || null; // sempre a de agora, nunca a capturada
+        await atualizarPainelMusica(session, atual, { novaMusica: pendente.novaMusica });
+        session.painelTrackUrl = atual ? atual.url : null;
+      }
+    } catch (e) { console.error('[PAINEL]', detalheErroPainel(e)); }
+    finally { session.painelRodando = false; }
+    return session.painelMsg || null;
+  })();
   return session.painelFila;
 }
 async function atualizarPainelMusica(session, track, opcoes) {
@@ -8966,7 +10634,7 @@ async function atualizarPainelMusica(session, track, opcoes) {
     // Musica nova (regra do senhor): painel novo na frente e o antigo
     // sai, pra nunca ficarem dois. Se o novo nao sair, edita o antigo
     // no lugar — o canal nunca fica sem painel.
-    if (opcoes && opcoes.novaMusica && Date.now() - (session.painelCriadoEm || 0) >= 5000) {
+    if (opcoes && opcoes.novaMusica && Date.now() - (session.painelCriadoEm || 0) >= 2000) {
       let erroNovo = null;
       const nova = await enviarComPrioridade(canal, painelMusicaAntigo(track, session), 'silencioso')
         .catch((e) => { erroNovo = e; return null; });
@@ -9170,7 +10838,7 @@ async function tratarInteracao(interaction) {
     playNext(interaction.guild.id);
     return interaction.reply({ content: '⭐ Tocando: **' + faixa.title + '**', ephemeral: true });
   }
-  if (interaction.isStringSelectMenu() && interaction.customId === 'mus_extras') {
+  if (interaction.isStringSelectMenu() && (interaction.customId === 'mus_extras' || interaction.customId === 'mus_extras2')) {
     const chefe = ehChefe({ guild: interaction.guild, author: interaction.user, member: interaction.member });
     if (!chefe) return interaction.reply({ content: 'Extras só um chefe liga/desliga.', ephemeral: true });
     const chave = interaction.values[0];
@@ -9196,9 +10864,9 @@ async function tratarInteracao(interaction) {
         if (!chefe) return interaction.reply({ content: 'Extras só um chefe liga/desliga.', ephemeral: true });
         return interaction.reply({ ...payloadExtrasToggles(), ephemeral: true });
       }
-      if (['karaoke','duelo','resumo_noite','placar_live','clipar','musica_dia','quem_ouvindo','adivinha','radio'].includes(escolha)) {
+      if (['karaoke','duelo','resumo_noite','placar_live','clipar','musica_dia','quem_ouvindo','adivinha','radio','dj_verdade','galera_ama'].includes(escolha)) {
         const mapaAcao = { resumo_noite: 'resumoNoite', placar_live: 'placarLive',
-          musica_dia: 'musicaDoDia', quem_ouvindo: 'quemOuvindo' };
+          musica_dia: 'musicaDoDia', quem_ouvindo: 'quemOuvindo', dj_verdade: 'djVerdade', galera_ama: 'galeraAma' };
         const acao = mapaAcao[escolha] || escolha;
         if (!session && !['resumoNoite','placarLive','radio'].includes(acao)) {
           return interaction.reply({ content: 'Não tem sessão de música agora.', ephemeral: true });
@@ -9260,7 +10928,8 @@ async function tratarInteracao(interaction) {
         const lista = rankingPedidos(rankingPedidosDados, Date.now());
         if (!lista.length) return interaction.reply({ content: '🎵 Ninguem pediu musica essa semana ainda.', ephemeral: true });
         return interaction.reply({ ephemeral: true, content: '🎵 **Ranking da galera — quem mais pediu na semana**\n' +
-          lista.map((x, i) => (i + 1) + '. **' + (x.nome || x.userId) + '** — ' + x.total + ' pedido(s)').join('\n') });
+          lista.map((x, i) => (i + 1) + '. **' + (x.nome || x.userId) + '** — ' + x.total + ' pedido(s)' +
+            (extraLigado('tituloMusical') ? ' • ' + tituloMusicalDe(historicoPedidosDados.usuarios[String(x.userId)]).titulo : '')).join('\n') });
       }
       if (escolha === 'embaralhar' || escolha === 'limpar') {
         if (!chefe) return interaction.reply({ content: 'Isso ai so o Pedrao_PH ou o Golem_Sinistro mexe.', ephemeral: true });
@@ -9408,7 +11077,7 @@ async function tratarInteracao(interaction) {
     if (!sessao) return interaction.reply({ content: 'O Golem nao ta tocando nada agora no servidor.', ephemeral: true });
     sessao.queue.push({ title: dados.title, url: dados.url, thumbnail: dados.thumbnail,
       pedidoPor: interaction.user.id, pedidoPorNome: interaction.user.username });
-    registrarPedido(interaction.user.id, interaction.user.username);
+    registrarPedido(interaction.user.id, interaction.user.username, { title: dados.title, url: dados.url });
     saveQueueState(dados.guildId);
     if (!sessao.current) playNext(dados.guildId);
     else enviarPainelMusica(sessao, sessao.current);
@@ -9501,7 +11170,7 @@ async function tratarInteracao(interaction) {
       }
       const faixa = { title: item.title, url: item.url, duration: item.duration,
         thumbnail: item.thumbnail, pedidoPor: interaction.user.id, pedidoPorNome: interaction.user.username };
-      registrarPedido(interaction.user.id, interaction.user.username);
+      registrarPedido(interaction.user.id, interaction.user.username, faixa);
       if (session.current && !dono) {
         session.queue.unshift(faixa); saveQueueState(interaction.guild.id);
         return interaction.reply({ content: '⭐ **' + faixa.title + '** foi pra frente da fila.', ephemeral: true });
@@ -9533,7 +11202,7 @@ async function tratarInteracao(interaction) {
         const faixa = await buscarParecida(session.current);
         if (!faixa) return interaction.editReply({ content: '✨ Nao achei uma parecida boa agora.' }).catch(() => {});
         faixa.pedidoPor = interaction.user.id; faixa.pedidoPorNome = interaction.user.username;
-        registrarPedido(interaction.user.id, interaction.user.username);
+        registrarPedido(interaction.user.id, interaction.user.username, faixa);
         session.queue.push(faixa);
         saveQueueState(interaction.guild.id);
         enviarPainelMusica(session, session.current);
@@ -10103,6 +11772,7 @@ function coletarEstado() {
     convites: (typeof convitesDados === 'object' && convitesDados) ? convitesDados : {},
     listaPermanente: listaPermanenteDados, // v83: listas por usuario sincronizam entre PCs
     bloqueadas: bloqueadasDados, // v87: "essa nao" por usuario sincroniza entre PCs
+    historicoPedidos: historicoPedidosDados, // v88: registro completo de pedidos por pessoa
   };
 }
 async function acharMsgEstado() {
@@ -10124,7 +11794,7 @@ async function publicarEstado() {
     // v69: hash sem timestamps/posicao; igual ao ultimo = nao publica
     const hashBase = JSON.stringify({ xp: estado.xp, filaAtual: estado.fila && estado.fila.current && estado.fila.current.url,
       fila: estado.fila && (estado.fila.queue || []).map((t) => t.url), meme: estado.ultimoMeme,
-      promo: estado.promocoesUltimo, cortes: estado.cortesPostados, presenca: estado.presenca, convites: estado.convites, listaPermanente: estado.listaPermanente, bloqueadas: estado.bloqueadas });
+      promo: estado.promocoesUltimo, cortes: estado.cortesPostados, presenca: estado.presenca, convites: estado.convites, listaPermanente: estado.listaPermanente, bloqueadas: estado.bloqueadas, historicoPedidos: estado.historicoPedidos });
     const hash = require('crypto').createHash('sha1').update(hashBase).digest('hex');
     if (hash === ultimoHashEstado) { console.log('[SYNC] Estado igual ao ultimo publicado; nao republico.'); return; }
     const anexo = { attachment: Buffer.from(JSON.stringify(estado), 'utf8'), name: 'estado.json' };
@@ -10245,6 +11915,10 @@ async function baixarEMesclarEstado() {
     if (remoto.bloqueadas && typeof remoto.bloqueadas === 'object') {
       bloqueadasDados = mesclarBloqueadas(bloqueadasDados, remoto.bloqueadas);
       try { fs.writeFileSync(bloqueadasPath, JSON.stringify(bloqueadasDados, null, 2)); } catch (e) {}
+    }
+    if (remoto.historicoPedidos && typeof remoto.historicoPedidos === 'object') {
+      historicoPedidosDados = mesclarHistoricoPedidos(historicoPedidosDados, remoto.historicoPedidos);
+      try { fs.writeFileSync(historicoPedidosPath, JSON.stringify(historicoPedidosDados, null, 1)); } catch (e) {}
     }
     console.log('[SYNC] Mescla pronta. Arquivos locais continuam como backup.');
   } catch (e) {

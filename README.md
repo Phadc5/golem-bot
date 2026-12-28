@@ -50,18 +50,20 @@
 ---
 
 <!-- AUTO:NOVIDADES:INICIO -->
-## 🆕 Novidades da versão atual — v87
+## 🆕 Novidades da versão atual — v88
 
-> 🤖 Quem atualizou esta página foi o próprio Golem: quando uma versão nova sai, ele mesmo traz a novidade para cá. Um robô lê o `versao.json` deste repositório de hora em hora (e na hora em que sai versão nova) e reescreve esta seção. A versão de hoje é a do selo no topo.
+### ✨ O que chegou na v88
 
-### ✨ O que chegou na v87
-
-- 🎙️ **Pedido por voz entende de todo jeito**: sinônimos e frases soltas ("coloca", "bota", "põe", "pula", "segura", "mais alto", "favorita essa"...), com inteligência gratuita (Groq/Gemini) de reserva interpretando a intenção quando a frase não casa — sem chave nova, sem custo.
-- ⭐ **Preferidas e preferência**: "dá preferência pra essa lista agora", "toca minha música preferida" (a mais tocada/guardada da sua lista) e opção ⭐ Músicas preferidas no Menu, só para quem clicou.
-- 🌈 **Clima, surpresa, de novo, essa não**: "toca algo para animar/relaxar/focar/treinar", "surpresa" do seu gosto sem repetir as últimas, "de novo" repete a sua última, "essa não" pula e nunca mais toca essa para você, "toca daqui a pouco" agenda depois da atual e "ajuda" manda tudo no privado.
-- 🎤⚔️🎸⏰🌙 **Extras novos, tudo ligável/desligável no Menu**: karaokê com letra acompanhando no canal, duelo de DJs com votação, "toca só rock" por um tempo, alarme musical na hora marcada, resumo da noite, boas-vindas com a preferida, parabéns com música, enquete e sorteio por voz, "avisa a galera" dos chefes, aviso de live com botão Assistir, placar de quem mais interage, clipar o momento pros cortes, "toca a do aniversariante", dedicar música, "quem está ouvindo?", "silêncio"/"volta", contagem regressiva da live, aviso de raid, adivinha a música com placar, batalha de bandas, música do dia e rádio do servidor com programação por horário.
-- 🎚️🎯🔭💾 **Mais**: transição de DJ (crossfade), "toca no refrão", "toca essa ao vivo/acústica", descoberta ("algo que eu nunca ouvi", "só lançamentos", "só clássicos dos anos 2000"), fila inteligente com revezamento, "salva essa sessão", "toca a música do jogo" (trilha do jogo do dono) e "modo show" (painel muda, fila vira votação, anuncia cada música como locutor).
-- 🔧 **Correção**: o aviso "erro repetindo (FFMPEG)" era falso alarme — avisos normais do ffmpeg a cada música eram contados como erro. Agora só erro de verdade entra no log e no aviso.
+- 🎧 **DJ de verdade**: lê a **energia do canal** (animado sobe o ritmo, esfriou troca o estilo) e o **registro completo da pessoa** — todas as músicas que ela já pediu, guardado para sempre e sincronizado entre os PCs. "Toca uma que eu vou gostar", "algo do meu estilo", "escolhe pra mim", "manda uma boa aí", "o que combina comigo?" — ele escolhe no estilo dela, variando sem repetir sempre as mesmas.
+- 📸 **Pedido por foto**: manda o print da música no #pedir-musica que ele reconhece e toca. 🎬 **"Toca a do filme"** (trilha de filme/série). 🏃 **Maratona** (discografia na fila). ❤️ **"Só as que a galera ama"** (mais guardadas do servidor).
+- 🎼 **Perfil musical** ("qual é o meu estilo?" com gráfico no privado), 👥 **"toca igual a ele"**, 💘 **compatibilidade de gosto com porcentagem**, 📻 **rádio pessoal que aprende** com o registro inteiro e 🆕 **"me indica uma banda nova"** no estilo da pessoa.
+- 🌙 **Memória de sessão** ("toca igual àquela noite"), ⭐ **favoritas automáticas** (as que nunca pula), ⚔️ **duelo de gosto** (mistura duas pessoas), 🎧 **"toca para a galera que está aqui"** (gosto de todos no voz), 🎂 **aniversário musical** (primeira música que pediu) e 📈 **"o que eu ouvia ano passado?"** (evolução do gosto).
+- ✨ **"Golem, capricha"** (melhor fila com tudo que sabe da galera), 🧭 **descoberta segura** (uma nova a cada cinco conhecidas), 💌 **carta da semana** no privado, 📌 **"toca a que todo mundo guardou"**, 🎤 **sessão ao vivo** (anuncia a próxima com contagem, tipo show) e ⏳ **"volta no tempo"** (músicas da época que mais pedia).
+- 🪞 **"Golem, me conhece"** (frase do estilo da pessoa), 🏅 **título musical** pelo gosto no ranking, 🎯 **"toca a minha cara"**, 📅 **semana do gênero** misturada na fila, 👑 **"surpreende o dono"** (fila no gosto do Ivan pra abrir a live) e 💌 **recado musical** (música programada para quando a pessoa entrar no voz).
+- 🧠 **Cérebro musical por horário** (clima certo pra cada hora), 🔀 **anti-repetição inteligente** (alterna banda/época/idioma), 👀 **"lê a sala"** (clima do canal e o que vai tocar), 🎉💬🔴 **modos festa/conversa/live**, 🗂️ **arquivo vivo pesquisável** ("o que tocou ontem à noite?") e 📤 **exportar lista em arquivo** no privado.
+- 📥 **Importar lista por link de playlist**, 🧹 **"limpa minha lista"** (duplicadas/fora do ar), 📖 **fila com capítulos**, 🎸 **"só uma de cada" banda**, 🌡️ **termômetro fogo/gelo no painel**, 🌈 **clima por situação** (chorar/treinar/dirigir), ⏰ **lembrete musical no privado** e 📊 **estatística do servidor**.
+- 🔧 **Correção do painel**: ao trocar a música, o painel atualiza nome e foto na hora, um só e fixo (a fila de edições de progresso segurava a troca com a música velha).
+- ⚙️ Tudo ligável/desligável no Menu > Extras (só chefes), sem remover nada que já existia.
 <!-- AUTO:NOVIDADES:FIM -->
 
 ---
