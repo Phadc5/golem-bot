@@ -50,15 +50,16 @@
 ---
 
 <!-- AUTO:NOVIDADES:INICIO -->
-## 🆕 Novidades da versão atual — v85
+## 🆕 Novidades da versão atual — v87
 
-> 🤖 Quem atualizou esta página foi o próprio Golem: quando uma versão nova sai, ele mesmo traz a novidade para cá. Um robô lê o `versao.json` deste repositório de hora em hora (e na hora em que sai versão nova) e reescreve esta seção. A versão de hoje é a do selo no topo.
+### ✨ O que chegou na v87
 
-### ✨ O que chegou na v85
-
-- 🎵 **Painel novo aparecendo de verdade**: a edição do painel era recusada pelo Discord e o layout antigo ficava preso; agora edita do jeito certo e, se algo falhar, troca por um painel novo.
-- 📌 **Painel sempre fixo e ativo**: um painel só no #pedir-musica, nunca some sozinho; quando começa outra música, o painel novo aparece na frente e o antigo sai, nunca ficam dois.
-- 🎛️ E continua tudo da v83/v84: Golem Play profissional com oito funções, lista permanente por usuário, maisinho ➕, painel compacto com foto grande e cinco fileiras, histórico, salvar fila, modo live, ranking, pedido por voz e atualização automática sem popup.
+- 🎙️ **Pedido por voz entende de todo jeito**: sinônimos e frases soltas ("coloca", "bota", "põe", "pula", "segura", "mais alto", "favorita essa"...), com inteligência gratuita (Groq/Gemini) de reserva interpretando a intenção quando a frase não casa — sem chave nova, sem custo.
+- ⭐ **Preferidas e preferência**: "dá preferência pra essa lista agora", "toca minha música preferida" (a mais tocada/guardada da sua lista) e opção ⭐ Músicas preferidas no Menu, só para quem clicou.
+- 🌈 **Clima, surpresa, de novo, essa não**: "toca algo para animar/relaxar/focar/treinar", "surpresa" do seu gosto sem repetir as últimas, "de novo" repete a sua última, "essa não" pula e nunca mais toca essa para você, "toca daqui a pouco" agenda depois da atual e "ajuda" manda tudo no privado.
+- 🎤⚔️🎸⏰🌙 **Extras novos, tudo ligável/desligável no Menu**: karaokê com letra acompanhando no canal, duelo de DJs com votação, "toca só rock" por um tempo, alarme musical na hora marcada, resumo da noite, boas-vindas com a preferida, parabéns com música, enquete e sorteio por voz, "avisa a galera" dos chefes, aviso de live com botão Assistir, placar de quem mais interage, clipar o momento pros cortes, "toca a do aniversariante", dedicar música, "quem está ouvindo?", "silêncio"/"volta", contagem regressiva da live, aviso de raid, adivinha a música com placar, batalha de bandas, música do dia e rádio do servidor com programação por horário.
+- 🎚️🎯🔭💾 **Mais**: transição de DJ (crossfade), "toca no refrão", "toca essa ao vivo/acústica", descoberta ("algo que eu nunca ouvi", "só lançamentos", "só clássicos dos anos 2000"), fila inteligente com revezamento, "salva essa sessão", "toca a música do jogo" (trilha do jogo do dono) e "modo show" (painel muda, fila vira votação, anuncia cada música como locutor).
+- 🔧 **Correção**: o aviso "erro repetindo (FFMPEG)" era falso alarme — avisos normais do ffmpeg a cada música eram contados como erro. Agora só erro de verdade entra no log e no aviso.
 <!-- AUTO:NOVIDADES:FIM -->
 
 ---

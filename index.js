@@ -105,7 +105,7 @@ const SO_NUVEM = MODO === 'nuvem';
 const SO_PC = MODO === 'pc';
 
 // ===== v67: versao, atualizacao com aviso e revezamento entre PCs =====
-const VERSAO_ATUAL = 85;
+const VERSAO_ATUAL = 87;
 // TROCAR se o repositorio mudar: manifesto publico {versao, url, notas, sha256?}
 // v83: sha256 opcional no manifesto; se vier, o codigo baixado e conferido.
 const URL_ATUALIZACAO = process.env.GOLEM_URL_ATUALIZACAO || 'https://raw.githubusercontent.com/Phadc5/golem-bot/main/versao.json';
@@ -162,10 +162,11 @@ function embedMusica(track, titulo, session) {
     if (session.repeticao && session.repeticao !== 'off') extras.push('🔁 Repetir: ' + (session.repeticao === 'musica' ? 'esta música' : 'a fila'));
     if (session.modoLive) extras.push('🔴 Modo live ligado');
     if (session.pedidoVoz) extras.push('🎙️ Pedido por voz ligado — fala "Golem, toca..."');
+    if (session.modoShow) extras.push('🎙️ MODO SHOW — fila por votação da galera');
     if (extras.length) linhas.push(extras.join(' • '));
   }
   const e = new EmbedBuilder().setColor(COR.musica)
-    .setTitle(titulo || '🎵 Tocando agora')
+    .setTitle(titulo || (session && session.modoShow ? '🎙️ MODO SHOW — Tocando agora' : '🎵 Tocando agora'))
     .setDescription(linhas.join('\n'))
     .setFooter({ text: 'Golem • Servidor de Live • criado por Pedrão_PH' });
   const t = track.thumbnail || thumbYouTube(track.url);
@@ -487,6 +488,8 @@ function normalizarListaUsuario(dados) {
       guardadoPorNome: bruto.guardadoPorNome ? String(bruto.guardadoPorNome) : '',
       criadoEm: Number(bruto.criadoEm) || 0,
       atualizadoEm: Number(bruto.atualizadoEm) || Number(bruto.criadoEm) || 0,
+      vezesGuardada: Math.max(0, Number(bruto.vezesGuardada) || 0),
+      vezesTocada: Math.max(0, Number(bruto.vezesTocada) || 0),
     };
     if (removidos[item.id] && removidos[item.id] >= item.atualizadoEm) continue;
     const atual = porId.get(item.id);
@@ -543,6 +546,8 @@ function adicionarItemLista(dados, userId, itemBruto, agora) {
     guardadoPorNome: String(itemBruto.guardadoPorNome || (existente && existente.guardadoPorNome) || ''),
     criadoEm: existente ? existente.criadoEm : ts,
     atualizadoEm: ts,
+    vezesGuardada: (existente ? (Number(existente.vezesGuardada) || 0) : 0) + 1,
+    vezesTocada: existente ? (Number(existente.vezesTocada) || 0) : 0,
   };
   delete lista.removidos[id]; // guardar de novo ressuscita de proposito
   lista.itens = [item, ...lista.itens.filter((i) => i.id !== id)];
@@ -592,8 +597,47 @@ function salvarListaPermanenteArquivo(dados, caminho) {
   fs.writeFileSync(temporario, JSON.stringify(normalizarDadosLista(dados), null, 2));
   fs.renameSync(temporario, alvo); // troca atomica: nao corrompe se cair no meio
 }
+// Preferida = a mais tocada/guardada da lista DA PESSOA (tocada pesa
+// dobrado). Empate (ninguem tocou/guardou de novo): a guardada por ultimo.
+function pontuacaoPreferida(item) {
+  return (Number(item && item.vezesTocada) || 0) * 2 +
+    (Number(item && item.vezesGuardada) || 0);
+}
+function ordenarPreferidas(itens) {
+  return [...(itens || [])].sort((a, b) =>
+    pontuacaoPreferida(b) - pontuacaoPreferida(a) ||
+    (Number(b.atualizadoEm) || 0) - (Number(a.atualizadoEm) || 0) ||
+    (Number(b.criadoEm) || 0) - (Number(a.criadoEm) || 0));
+}
+function musicaPreferida(itens) {
+  const ordenadas = ordenarPreferidas(itens);
+  return ordenadas.length ? ordenadas[0] : null;
+}
+function registrarTocadaLista(dados, userId, id, agora) {
+  const ts = Number(agora) || Date.now();
+  const d = normalizarDadosLista(dados);
+  const lista = d.usuarios[String(userId || '')];
+  const item = lista ? lista.itens.find((i) => i.id === String(id)) : null;
+  if (!item) return { ok: false, dados: d };
+  item.vezesTocada = (Number(item.vezesTocada) || 0) + 1;
+  item.atualizadoEm = ts;
+  lista.atualizadoEm = ts;
+  d.atualizadoEm = ts;
+  return { ok: true, dados: d, item };
+}
 // [v83-lista-core-fim]
 let listaPermanenteDados = carregarListaPermanente();
+const bloqueadasPath = path.join(__dirname, 'bloqueadas.json');
+let bloqueadasDados = (() => {
+  try { return normalizarBloqueadas(JSON.parse(fs.readFileSync(bloqueadasPath, 'utf8'))); }
+  catch (_) { return normalizarBloqueadas(null); }
+})();
+function persistirBloqueadas() {
+  bloqueadasDados = normalizarBloqueadas(bloqueadasDados);
+  try { fs.writeFileSync(bloqueadasPath, JSON.stringify(bloqueadasDados, null, 2)); }
+  catch (e) { console.error('[BLOQUEADAS] Nao consegui salvar:', e.message); }
+  if (instanciaAtiva) agendarSyncEstado();
+}
 function persistirListaPermanente() {
   listaPermanenteDados = normalizarDadosLista(listaPermanenteDados);
   try { salvarListaPermanenteArquivo(listaPermanenteDados); }
@@ -699,6 +743,37 @@ function payloadMinhaLista(userId) {
   components.push(linhaGuardarLista());
   return { embeds: [embedMinhaLista(userId)], components };
 }
+function payloadPreferidas(userId) {
+  // Menu > Músicas preferidas: so quem clicou ve as proprias, da mais
+  // tocada/guardada pra menos, com tocar direto nas 2 primeiras.
+  const itens = ordenarPreferidas(itensListaPermanente(userId));
+  const e = new EmbedBuilder().setColor(COR.musica)
+    .setTitle('⭐ Minhas músicas preferidas (' + itens.length + ')')
+    .setFooter({ text: 'So voce ve • preferida = a mais tocada/guardada da sua lista' });
+  if (!itens.length) {
+    e.setDescription('Sua lista ta vazia ainda. Guarda uma musica com o ➕ do painel ou falando \"Golem, guarda essa\", que ela vira sua preferida.');
+  } else {
+    e.setDescription(itens.slice(0, 10).map((i, n) =>
+      (n === 0 ? '⭐ ' : '') + '**' + i.titulo.replace(/[|*_`~]/g, '').slice(0, 70) + '**' +
+      ' — tocada ' + (Number(i.vezesTocada) || 0) + 'x, guardada ' +
+      (Number(i.vezesGuardada) || 0) + 'x').join('\n'));
+    const comFoto = itens.find((i) => i.thumbnail);
+    if (comFoto) e.setThumbnail(comFoto.thumbnail);
+  }
+  const components = [];
+  if (itens.length) {
+    components.push(selectMinhaLista(userId));
+    itens.slice(0, 2).forEach((i) => components.push(new ActionRowBuilder().addComponents(
+      new ButtonBuilder().setCustomId('mus_guardada_tocar:' + i.id)
+        .setLabel(i.titulo.replace(/[|*_`~]/g, '').slice(0, 45) || 'Sem titulo')
+        .setEmoji('▶️').setStyle(ButtonStyle.Success),
+      new ButtonBuilder().setCustomId('mus_guardada_remover:' + i.id)
+        .setLabel('Remover').setEmoji('🗑️').setStyle(ButtonStyle.Danger),
+    )));
+  }
+  components.push(linhaGuardarLista());
+  return { embeds: [e], components };
+}
 function embedItemGuardado(item) {
   const e = new EmbedBuilder().setColor(COR.musica)
     .setTitle('📌 ' + item.titulo.slice(0, 240))
@@ -727,6 +802,8 @@ function modalGuardarLink() {
 // da musica atual (igual mus_num_): se a atual e de outra pessoa, entra
 // na frente da fila em vez de pular; senao toca ja e a atual volta depois.
 async function tocarItemGuardado(interaction, item) {
+  const reg = registrarTocadaLista(listaPermanenteDados, interaction.user.id, item.id, Date.now());
+  if (reg.ok) { listaPermanenteDados = reg.dados; persistirListaPermanente(); }
   let session = sessions.get(interaction.guild.id);
   if (!session) {
     const voz = interaction.member && interaction.member.voice && interaction.member.voice.channel;
@@ -896,21 +973,324 @@ function normalizarFala(texto) {
   return String(texto || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
     .replace(/[^a-z0-9 ]/g, ' ').replace(/\s+/g, ' ').trim();
 }
-// Pedido por voz: SO age com a palavra "golem"; resto da conversa ignora.
+// Pedido por voz FLEXIVEL (v87, ordem do senhor): reconhece o comando
+// falado de todo jeito — sinonimo, frase no meio, "por favor", "ai",
+// "pra mim" — nao so a frase exata. SO age com a palavra "golem" (ou o
+// que o reconhecedor ouviu parecido); resto da conversa ignora. Quando
+// nenhuma regra casa, quem chama tenta a IA gratuita (Groq/Gemini) como
+// reserva pra interpretar a intencao (interpretarComandoVozIA).
+const VERBOS_TOCAR_VOZ = '(?:toca|tocar|toque|play|bota|botar|coloca|colocar|poe|por|solta|soltar|manda|mete|quero ouvir|quero escutar|quero|ouvir|escutar)';
+function limparPedidoVoz(pedido) {
+  return String(pedido || '')
+    .replace(/\b(por favor|pra mim|para mim|ai|aqui|agora|logo|de novo|novamente)\b/g, ' ')
+    .replace(/\s+/g, ' ').trim()
+    .replace(/\ba ?cdc\b/g, 'AC/DC').replace(/\bac ?dc\b/g, 'AC/DC').replace(/\bcdc\b/g, 'AC/DC');
+}
 function parseComandoVoz(texto) {
   const t = normalizarFala(texto);
-  const m = t.match(/\bgolem\b\s*(.*)$/);
+  const m = t.match(/\b(golem|golan|golin|gollen|go lem|goli|gole|golens)\b\s*(.*)$/);
   if (!m) return null;
-  const resto = m[1].trim();
+  // Tira enchimento do comeco/meio que nao muda o comando.
+  let resto = (' ' + m[2].trim() + ' ')
+    .replace(/\b(por favor|faz um favor|me faz um favor|ei|o|a|ai|mano|cara|velho|senhor|entao|tipo assim|olha so|escuta|presta atencao)\b/g, ' ')
+    .replace(/\s+/g, ' ').trim();
   if (!resto) return null;
-  const toca = resto.match(/^(toca|tocar|play|bota|coloca|poe)\s+(.+)$/);
-  if (toca && toca[2].trim().length >= 2) return { acao: 'tocar', pedido: toca[2].trim() };
-  if (/^(proxima|pula|pular|skip)\b/.test(resto)) return { acao: 'proxima' };
-  if (/^(pausa|pausar|para ai|espera)\b/.test(resto)) return { acao: 'pausa' };
-  if (/^(continua|continuar|volta|despausa)\b/.test(resto)) return { acao: 'continua' };
-  if (/^(para|parar|stop|desliga a musica)\b/.test(resto)) return { acao: 'parar' };
-  if (/^(anterior|volta a musica|musica anterior)\b/.test(resto)) return { acao: 'anterior' };
+  const tem = (re) => re.test(resto);
+  // 1) Reconhecer musica cantada / que musica e essa (antes de tocar,
+  //    porque "voce reconhece essa musica? toca pra mim" e isso aqui).
+  if (tem(/\b(que|qual) musica (e|eh) (essa|esta)\b/) ||
+      tem(/\b(reconhece|reconhecer|descobre|descobrir|adivinha|adivinhar|identifica|identificar) (essa|esta|a) musica\b/) ||
+      tem(/\bque musica (eu )?(to|estou) cantando\b/) ||
+      tem(/\bcantar (um )?trecho\b/) ||
+      tem(/\bqual (e|eh) (o )?nome (dessa|desta|da) musica\b/))
+    return { acao: 'queMusica' };
+
+  // 1b) Extras aprovados (antes do tocar generico pra nao cair nele)
+  if (tem(/\b(karaoke|carauque|caraoque|letra acompanhando|canta junto|modo karaoke)\b/))
+    return { acao: 'karaoke' };
+  if (tem(/\b(duelo de djs|duelo|votacao da proxima|galera vota na proxima|vota na proxima)\b/))
+    return { acao: 'duelo' };
+  const batalha = resto.match(/\bbatalha (?:de bandas? )?(.+?) (?:contra|versus|vs|x) (.+)$/) ||
+    resto.match(/\b(.+?) (?:contra|versus|vs) (.+?) batalha\b/);
+  if (tem(/\bbatalha\b/) && batalha)
+    return { acao: 'batalhaBandas', pedido: batalha[1].trim(), alvo: batalha[2].trim() };
+  if (tem(/\bbatalha de bandas?\b/)) return { acao: 'batalhaBandas' };
+  if (tem(/\b(adivinha (a )?musica|jogo de adivinhar|adivinha ai|quebra cabeca musical)\b/))
+    return { acao: 'adivinha' };
+  if (tem(/\b(musica do dia|do dia de hoje|escolhida do dia)\b/))
+    return { acao: 'musicaDoDia' };
+  if (tem(/\b(aniversariante|do aniversariante|parabens pra|musica de aniversario)\b/))
+    return { acao: 'aniversariante' };
+  const dedicar = resto.match(/\b(?:dedica|dedicar|oferece|oferecer) (.+?) (?:pra|para|pro) (.+)$/);
+  if (dedicar) return { acao: 'dedicar', pedido: limparPedidoVoz(dedicar[1]), alvo: dedicar[2].trim() };
+  if (tem(/\b(quem (esta|ta) ouvindo|quem (esta|ta) no (voz|canal)|quem ta ai|lista de quem)\b/))
+    return { acao: 'quemOuvindo' };
+  if (tem(/^(silencio|cala a boca|quieto|abaixa tudo|silencia tudo)$/) ||
+      tem(/\b(faz silencio|modo silencio)\b/))
+    return { acao: 'silencio' };
+  if (tem(/\b(resumo da noite|resumo de hoje|o que tocou hoje|como foi a noite)\b/))
+    return { acao: 'resumoNoite' };
+  if (tem(/\b(placar da live|quem mais interage|quem mais interagiu|placar de interacao)\b/))
+    return { acao: 'placarLive' };
+  if (tem(/\b(clipa|clipar|clipe|guarda esse momento|salva esse momento|marca esse momento)\b/))
+    return { acao: 'clipar' };
+  const enquete = resto.match(/\benquete (.+)$/);
+  if (enquete) return { acao: 'enqueteVoz', texto: enquete[1].trim() };
+  if (tem(/\b(sorteia|sorteio|sortear)\b/) && tem(/\b(voz|canal|galera|ai|aqui)\b/))
+    return { acao: 'sorteioVoz' };
+  const avisa = resto.match(/\b(?:avisa (?:a )?galera|avisa todo mundo|recado (?:pra|para) (?:a )?galera|manda um recado)[: ]*(?:que )?(.*)$/);
+  if (avisa) return { acao: 'avisaGalera', texto: (avisa[1] || '').trim() };
+  if (tem(/\b(raid|invasao)\b/) && tem(/\b(chegando|chegou|vem ai|avisa|alerta)\b/))
+    return { acao: 'raid' };
+  const contagem = resto.match(/\bcontagem(?: regressiva)?(?: pra live| para a live| da live)?(?: de (\d{1,2}) minutos?)?(?: com (.+))?$/);
+  if (tem(/\bcontagem\b/) && contagem)
+    return { acao: 'contagemLive', minutos: contagem[1] ? Number(contagem[1]) : 5,
+      pedido: contagem[2] ? limparPedidoVoz(contagem[2]) : '' };
+  const alarme = resto.match(/\b(?:alarme|acorda|me acorda|despertador)\b(.*)$/);
+  if (alarme) {
+    const pedidoAlarme = (alarme[1] || '').replace(/\b(?:pras?|para as|as|a|de|daqui a?|minutos?|horas?|e meia|da noite|da manha|da tarde|\d{1,3}(?::\d{2})?)\b/g, ' ')
+      .replace(/\b(?:toca|tocar|coloca|com)\b/g, ' ').replace(/\s+/g, ' ').trim();
+    return { acao: 'alarme', texto: resto, pedido: limparPedidoVoz(pedidoAlarme) };
+  }
+  const genero = resto.match(/\b(?:toca|coloca|bota|poe|solta) so (rock|roque|metal|pop|sertanejo|pagode|funk|rap|eletronica|mpb|gospel|forro|reggae|jazz|blues|anime|games|lofi|relax)\b/) ||
+    resto.match(/\bmodo (rock|roque|metal|pop|sertanejo|pagode|funk|rap|eletronica|mpb|gospel|forro|reggae|jazz|blues|anime|games|lofi|relax)\b/) ||
+    resto.match(/\bso (rock|roque|metal|pop|sertanejo|pagode|funk|rap|eletronica|mpb|gospel|forro|reggae|jazz|blues|anime|games|lofi|relax)(?: por um tempo| agora| ai)?$/);
+  if (genero) return { acao: 'genero', genero: genero[1] === 'roque' ? 'rock' : genero[1] };
+  if (tem(/\b(no refrao|parte boa|pula pro refrao|vai pro refrao|toca o refrao)\b/))
+    return { acao: 'refrao' };
+  const versao = resto.match(/\b(?:toca|coloca|bota|quero) (?:essa )?(ao vivo|acustica|acustico|live|unplugged|remix|versao acustica|versao ao vivo)\b/) ||
+    resto.match(/\bversao (ao vivo|acustica|acustico|live|unplugged|remix)\b/);
+  if (versao) return { acao: 'versao', texto: /acust|unplugged/.test(versao[1]) ? 'acustica'
+    : (versao[1] === 'remix' ? 'remix' : 'ao vivo') };
+  const decada = resto.match(/\b(?:anos|decada de) (80|90|2000|2010|70|60)\b/);
+  if (tem(/\b(descoberta|algo novo|nunca ouvi|nao conheco|musica nova pra mim)\b/))
+    return { acao: 'descoberta', texto: 'nova' };
+  if (tem(/\b(so lancamentos|lancamentos|musicas novas|so novidades)\b/))
+    return { acao: 'descoberta', texto: 'lancamentos' };
+  if (decada) return { acao: 'descoberta', texto: 'decada', alvo: decada[1] };
+  if (tem(/\b(so classicos|classicos)\b/))
+    return { acao: 'descoberta', texto: 'classicos' };
+  if (tem(/\b(salva essa (sessao|secao)|salvar (sessao|secao)|guarda essa (sessao|secao)|salva tudo que tocou)\b/))
+    return { acao: 'salvaSessao' };
+  if (tem(/\b(fila inteligente|revezamento|revezar a fila)\b/)) {
+    if (tem(/\b(desliga|desligar|para|parar|tira)\b/)) return { acao: 'filaInteligente', ligado: false };
+    return { acao: 'filaInteligente', ligado: true };
+  }
+  if (tem(/\b(crossfade|transicao de dj|transicao entre musicas)\b/)) {
+    if (tem(/\b(desliga|desligar|para|parar|tira)\b/)) return { acao: 'crossfade', ligado: false };
+    return { acao: 'crossfade', ligado: true };
+  }
+  if (tem(/\b(musica do jogo|trilha do jogo|do jogo que ele ta jogando|tema do jogo)\b/))
+    return { acao: 'musicaDoJogo' };
+  if (tem(/\b(modo show|modo locutor|apresenta as musicas)\b/)) {
+    if (tem(/\b(desliga|desligar|para|parar|tira|sai do)\b/)) return { acao: 'modoShow', ligado: false };
+    return { acao: 'modoShow', ligado: true };
+  }
+  if (tem(/\bradio\b/)) {
+    if (tem(/\b(desliga|desligar|para|parar|tira)\b/)) return { acao: 'radio', ligado: false };
+    if (tem(/\b(liga|ligar|comeca|inicia|toca)\b/)) return { acao: 'radio', ligado: true };
+    return { acao: 'radio' };
+  }
+  // 2) Preferencia / preferidas
+  if (tem(/\b(da|dar|deixa|deixar|coloca|colocar|poe|por|bota|botar|passa|passar|joga|jogar) (a )?preferencia\b/) &&
+      tem(/\b(lista|playlist|preferidas?|favoritas?)\b/))
+    return { acao: 'preferenciaLista' };
+  if (tem(/\bpreferencia (pra|para|nessa|nesta|na) (lista|playlist)\b/) ||
+      tem(/\b(lista|playlist) (na frente|primeiro|antes de tudo|com preferencia)\b/) ||
+      tem(/\b(passa|passar|joga|jogar|coloca|colocar|poe|bota) (na frente|primeiro)\b/) && tem(/\b(lista|playlist|preferidas|favoritas)\b/))
+    return { acao: 'preferenciaLista' };
+  if (tem(new RegExp('\\b' + VERBOS_TOCAR_VOZ + '\\b')) &&
+      tem(/\b(minha|a) (musica )?(preferida|favorita)\b/) &&
+      !tem(/\b(lista|playlist|preferidas|favoritas)\b/))
+    return { acao: 'tocarPreferida' };
+  if (tem(/\b(mostra|mostrar|manda|mandar|ver|ve|quero ver|quais sao|o que tem)\b/) &&
+      tem(/\b(preferidas|favoritas)\b/))
+    return { acao: 'verPreferidas' };
+  if (tem(new RegExp('\\b' + VERBOS_TOCAR_VOZ + '\\b')) &&
+      tem(/\b(minhas? )?(preferidas|favoritas)\b/))
+    return { acao: 'tocarPreferidas' };
+  // 3) Lista permanente de quem falou
+  if (tem(new RegExp('\\b' + VERBOS_TOCAR_VOZ + '\\b')) &&
+      tem(/\b(minha|a minha) (lista|playlist)\b/))
+    return { acao: 'tocarMinhaLista' };
+  if (tem(/\b(o que tem|que tem|mostra|mostrar|manda|mandar|ver|ve|quais)\b/) &&
+      tem(/\b(minha|a minha) (lista|playlist)\b/) &&
+      !tem(new RegExp('\\b' + VERBOS_TOCAR_VOZ + '\\b')))
+    return { acao: 'verMinhaLista' };
+  if (tem(/\b(guarda|guardar|salva|salvar|favorita|favoritar|adiciona|adicionar|coloca|colocar|poe|por|bota|botar)\b/) &&
+      tem(/\b(essa|isso|esta|essa musica|na minha lista|na lista|nas preferidas|nas favoritas)\b/) &&
+      !tem(/\b(fila|parecida)\b/))
+    return { acao: 'guardarEssa' };
+  if (tem(/\bsalva(r)? (a )?fila\b/) || tem(/\bguarda(r)? (a )?fila\b/))
+    return { acao: 'salvarFila' };
+  // 4) O que esta tocando / letra / historico / ranking / fila
+  if (tem(/\b(o que|que musica|qual musica|qual) (esta|ta|e que esta|que ta) tocando\b/) ||
+      tem(/\bque musica (esta|ta) (tocando|rolando)\b/) ||
+      tem(/\bo que (esta|ta) (rolando|tocando)\b/) || tem(/\bque (esta|ta) (rolando|tocando)\b/) ||
+      tem(/\bnome (dessa|desta) musica\b/))
+    return { acao: 'oQueTocando' };
+  if (tem(/\b(letra|lyrics)\b/) && tem(/\b(mostra|manda|ver|quero|qual|dessa|desta|da musica|musica)\b/))
+    return { acao: 'letra' };
+  if (tem(/\b(historico|ultimas tocadas|que tocou|tocou antes|tocadas)\b/))
+    return { acao: 'historico' };
+  if (tem(/\b(ranking|quem (mais )?pediu|quem ta ganhando|placar)\b/))
+    return { acao: 'ranking' };
+  if (tem(/\b(fila|queue)\b/) && tem(/\b(mostra|manda|ver|ve|quais|o que tem|como ta|como esta)\b/))
+    return { acao: 'fila' };
+  // 5) Parecida / embaralhar / repetir / automatico
+  if (tem(/\b(parecida|parecido)\b/) || tem(/\b(no mesmo estilo|nesse estilo|algo assim)\b/))
+    return { acao: 'parecida' };
+  if (tem(/\b(embaralha|embaralhar|mistura|misturar|shuffle|aleatorio)\b/))
+    return { acao: 'embaralhar' };
+  if (tem(/\b(repete|repetir|replay|de novo essa|toca de novo|loop)\b/)) {
+    if (tem(/\b(fila|tudo|todas)\b/)) return { acao: 'repetir', modo: 'fila' };
+    if (tem(/\b(desliga|desligar|para|parar|tira|tirar|cancela|cancelar)\b/)) return { acao: 'repetir', modo: 'off' };
+    return { acao: 'repetir', modo: 'musica' };
+  }
+  if (tem(/\b(automatico|autoplay|sozinho)\b/)) {
+    if (tem(/\b(desliga|desligar|para|parar|tira|tirar|sem)\b/)) return { acao: 'automatico', ligado: false };
+    return { acao: 'automatico', ligado: true };
+  }
+  // 7b) Ideias aprovadas: ajuda, essa nao, de novo, surpresa, clima,
+  //     agendar pra depois da atual.
+  if (tem(/\b(ajuda|socorro|o que voce entende|que voce entende|quais comandos|que comandos|me ensina|como (eu )?falo|o que (eu )?posso (falar|pedir))\b/))
+    return { acao: 'ajudaVoz' };
+  if (tem(/\b(essa nao|isso nao|nao gostei|odeio essa|detesto essa|nunca mais( essa| toca)?|ban(e|ir)? essa|tira essa musica|nao quero essa|essa e ruim|que musica ruim)\b/))
+    return { acao: 'essaNao' };
+  if (tem(/\b(de novo|outra vez|repete a minha|toca a minha de novo|a minha de novo|ultima que (eu )?pedi|que eu pedi antes)\b/) &&
+      !tem(/\b(fila|tudo|todas)\b/))
+    return { acao: 'deNovo' };
+  if (tem(/\b(surpresa|me surpreende|surpreende|escolhe (voce|ai)|decide (voce|ai)|tanto faz|qualquer uma|qualquer musica|do meu gosto|algo que eu goste)\b/))
+    return { acao: 'surpresa' };
+  const clima = resto.match(/\b(?:toca|tocar|coloca|colocar|bota|botar|poe|por|solta|soltar|manda|quero|quero ouvir)?\s*(?:algo|uma musica|musica|som)?\s*(?:pra|para) (animar|relaxar|focar|treinar|dormir|estudar|festa|chorar|dirigir|jogar|churrasco)\b/) ||
+    resto.match(/\b(clima|vibe) (?:de )?(animar|relaxar|focar|treinar|dormir|estudar|festa|chorar|romantico|dirigir|jogar|churrasco)\b/) ||
+    resto.match(/\b(musica|som) (romantica|romantico|animada|relaxante|calma|triste)\b/);
+  if (clima) {
+    const mapa = { romantica: 'romantico', animada: 'animar', relaxante: 'relaxar',
+      calma: 'relaxar', triste: 'chorar' };
+    return { acao: 'clima', clima: mapa[clima[1]] || clima[1] };
+  }
+  const depois = resto.match(/\b(?:toca|tocar|coloca|colocar|bota|botar|poe|por|solta|soltar|agenda|agendar|deixa|deixar)\s+(.+?)\s+(?:daqui a? ?pouco|depois dessa|depois desta|em seguida|logo depois|pra depois|para depois)\b/) ||
+    resto.match(/\b(?:daqui a? ?pouco|depois dessa|depois desta|em seguida)\s+(?:toca|tocar|coloca|colocar|bota|botar|poe|por|solta|soltar)\s+(.+)$/);
+  if (depois && limparPedidoVoz(depois[1]).length >= 2)
+    return { acao: 'tocar', pedido: limparPedidoVoz(depois[1]), depois: true };
+  if (tem(/\b(daqui a? ?pouco|depois dessa|depois desta|em seguida|agenda|agendar)\b/) &&
+      tem(new RegExp('\\b' + VERBOS_TOCAR_VOZ + '\\b')))
+    return { acao: 'tocarPreferida', depois: true };
+  // 6) Volume de todo jeito
+  const volNum = resto.match(/\bvolume (?:pra |para |em |no |de )?(\d{1,3})\b/) ||
+    resto.match(/\b(?:coloca|poe|bota|deixa|ajusta) (?:o )?volume (?:pra |para |em |no |de )?(\d{1,3})\b/);
+  if (volNum) return { acao: 'volume', valor: Number(volNum[1]) };
+  if (tem(/\b(desmuta|desmutar|volta o som|solta o som|tira o mudo)\b/)) return { acao: 'mutar', mutado: false };
+  if (tem(/\b(muta|mutar|silencia|sem som|tira o som)\b/)) return { acao: 'mutar', mutado: true };
+  if (tem(/\b(volume|som)\b/) && tem(/\b(maximo|no talo|no maximo|tudo)\b/)) return { acao: 'volume', valor: 400 };
+  if (tem(/\b(aumenta|aumentar|sobe|subir|mais alto|mais volume|volume mais|fala mais alto)\b/) &&
+      tem(/\b(volume|som|musica|alto|mais|aumenta|sobe)\b/))
+    return { acao: 'volumePasso', direcao: 1 };
+  if (tem(/\b(diminui|diminuir|abaixa|abaixar|mais baixo|menos volume|volume menos|fala mais baixo)\b/) &&
+      tem(/\b(volume|som|musica|baixo|menos|abaixa|diminui)\b/))
+    return { acao: 'volumePasso', direcao: -1 };
+  // 7) Avancar/voltar segundos, anterior, proxima, pausa, continua, parar
+  const seg = resto.match(/\b(avanca|avancar|adianta|adiantar|pula|pular) (\d{1,3}) (segundos|segundo|seg|s)\b/);
+  if (seg) return { acao: 'avancar', segundos: Number(seg[2]) };
+  const segV = resto.match(/\b(volta|voltar|retrocede|retroceder) (\d{1,3}) (segundos|segundo|seg|s)\b/);
+  if (segV) return { acao: 'avancar', segundos: -Number(segV[2]) };
+  if (tem(/\b(anterior|musica anterior|volta a musica|volta pra anterior|toca a anterior|de volta)\b/) &&
+      !tem(/\bvolume\b/))
+    return { acao: 'anterior' };
+  if (tem(/\b(proxima|proximo|pula|pular|skip|passa|passar|troca|trocar|outra musica|outra)\b/) &&
+      !tem(new RegExp('\\b' + VERBOS_TOCAR_VOZ + ' (?!outra\\b)')))
+    return { acao: 'proxima' };
+  if (tem(/\b(vota|votar|votacao) (pra|para) pular\b/)) return { acao: 'votarPular' };
+  if (tem(/\b(pausa|pausar|pause|segura|segurar|espera|esperar|congela)\b/))
+    return { acao: 'pausa' };
+  if (tem(/\b(continua|continuar|despausa|despausar|resume|volta a tocar|toca de novo onde parou)\b/) || resto === 'volta')
+    return { acao: 'continua' };
+  if (tem(/\b(para|parar|pare|stop|desliga|desligar|encerra|encerrar|sai|sair|fecha|fechar)\b/) &&
+      tem(/\b(musica|tudo|ai|isso|som|de tocar|o som)?\b/))
+    return { acao: 'parar' };
+  // 8) Preferencia pra uma musica nomeada: "da preferencia pra numb"
+  const pref = resto.match(/\b(?:da|dar|passa|passar|joga|jogar) (?:a )?preferencia (?:pra|para|pro) (.+)$/);
+  if (pref && limparPedidoVoz(pref[1]).length >= 2)
+    return { acao: 'preferenciaMusica', pedido: limparPedidoVoz(pref[1]) };
+  // 9) Tocar qualquer coisa: verbo em qualquer lugar da frase
+  const toca = resto.match(new RegExp('\\b' + VERBOS_TOCAR_VOZ + '\\b\\s+(.+)$'));
+  if (toca) {
+    const pedido = limparPedidoVoz(toca[1].replace(/^a cdc\b/, 'AC/DC').replace(/^(a|o|uma|um|essa|esse) musica (do|da|de) /, '$2 ')
+      .replace(/^(a|o|uma|um) /, ''));
+    if (pedido.length >= 2 && !/^(musica|som|ai)$/.test(pedido))
+      return { acao: 'tocar', pedido };
+  }
+  // 10) So o nome da musica/banda depois do golem: "golem numb linkin park"
+  //     (frase curta sem verbo de conversa) vira pedido de tocar.
+  if (resto.split(' ').length <= 6 &&
+      !tem(/\b(obrigado|valeu|boa|bom dia|boa noite|oi|ola|tchau|kkk|haha|live|jogo|servidor)\b/))
+    return { acao: 'tocar', pedido: limparPedidoVoz(resto) };
   return null;
+}
+// Valida o JSON que a IA reserva devolve: so acao conhecida, com pedido
+// curto. Qualquer outra coisa vira null (ignora, nunca executa no escuro).
+const ACOES_VOZ_IA = ['tocar','proxima','pausa','continua','parar','anterior',
+  'guardarEssa','tocarMinhaLista','verMinhaLista','preferenciaLista',
+  'tocarPreferida','tocarPreferidas','verPreferidas','parecida','volume',
+  'volumePasso','mutar','oQueTocando','queMusica','letra','historico',
+  'ranking','fila','embaralhar','repetir','automatico','salvarFila',
+  'karaoke','duelo','genero','alarme','resumoNoite','aniversariante',
+  'dedicar','quemOuvindo','silencio','contagemLive','raid','adivinha',
+  'batalhaBandas','musicaDoDia','enqueteVoz','sorteioVoz','avisaGalera',
+  'placarLive','clipar','radio','refrao','versao','descoberta',
+  'salvaSessao','filaInteligente','crossfade','musicaDoJogo','modoShow',
+  'preferenciaMusica','avancar','votarPular','clima','surpresa','deNovo','essaNao','ajudaVoz'];
+function validarComandoVozIA(bruto) {
+  let obj = bruto;
+  if (typeof bruto === 'string') {
+    const m = bruto.match(/\{[\s\S]*\}/);
+    if (!m) return null;
+    try { obj = JSON.parse(m[0]); } catch (_) { return null; }
+  }
+  if (!obj || typeof obj !== 'object' || !ACOES_VOZ_IA.includes(obj.acao)) return null;
+  const cmd = { acao: obj.acao };
+  if (['tocar','preferenciaMusica','dedicar','batalhaBandas','contagemLive','alarme'].includes(obj.acao)) {
+    cmd.pedido = limparPedidoVoz(normalizarFala(obj.pedido || '')).slice(0, 120);
+    if (cmd.pedido.length < 2 && !['contagemLive','alarme','batalhaBandas'].includes(obj.acao)) return null;
+  }
+  if (obj.acao === 'genero') {
+    cmd.genero = normalizarFala(obj.genero || obj.pedido || '').split(' ')[0];
+    if (!GENEROS_VOZ[cmd.genero]) return null;
+  }
+  if (['enqueteVoz','avisaGalera','alarme'].includes(obj.acao))
+    cmd.texto = String(obj.texto || obj.pedido || '').slice(0, 200);
+  if (obj.alvo) cmd.alvo = normalizarFala(obj.alvo).slice(0, 60);
+  if (obj.acao === 'contagemLive') {
+    const min = Number(obj.minutos);
+    cmd.minutos = isFinite(min) && min > 0 ? Math.min(60, Math.round(min)) : 5;
+  }
+  if (['radio','filaInteligente','crossfade','modoShow'].includes(obj.acao) && typeof obj.ligado === 'boolean') cmd.ligado = obj.ligado;
+  if (obj.acao === 'versao') cmd.texto = /acust/.test(normalizarFala(obj.texto || '')) ? 'acustica' : 'ao vivo';
+  if (obj.acao === 'descoberta') {
+    cmd.texto = ['nova','lancamentos','decada','classicos'].includes(obj.texto) ? obj.texto : 'nova';
+    if (obj.alvo) cmd.alvo = String(obj.alvo).slice(0, 10);
+  }
+  if (obj.acao === 'volume') {
+    const v = Number(obj.valor);
+    if (!isFinite(v)) return null;
+    cmd.valor = Math.max(0, Math.min(400, Math.round(v)));
+  }
+  if (obj.acao === 'volumePasso') cmd.direcao = Number(obj.direcao) < 0 ? -1 : 1;
+  if (obj.acao === 'mutar') cmd.mutado = obj.mutado !== false;
+  if (obj.acao === 'repetir') cmd.modo = ['off','musica','fila'].includes(obj.modo) ? obj.modo : 'musica';
+  if (obj.acao === 'automatico') cmd.ligado = obj.ligado !== false;
+  if (obj.acao === 'clima') {
+    cmd.clima = normalizarFala(obj.clima || '').split(' ')[0];
+    if (!CLIMAS_VOZ[cmd.clima]) return null;
+  }
+  if (obj.depois === true) cmd.depois = true;
+  if (obj.acao === 'avancar') {
+    const seg = Number(obj.segundos);
+    if (!isFinite(seg) || !seg) return null;
+    cmd.segundos = Math.max(-120, Math.min(120, Math.round(seg)));
+  }
+  return cmd;
 }
 function volumeModoLive(volume, donoFalando, ligado) {
   const v = Math.max(0, Math.min(400, Math.round(Number(volume) || 0)));
@@ -927,6 +1307,293 @@ function montarWav(pcm, sampleRate, canais) {
   cab.writeUInt32LE(taxa * ch * 2, 28); cab.writeUInt16LE(ch * 2, 32); cab.writeUInt16LE(16, 34);
   cab.write('data', 36); cab.writeUInt32LE(dados.length, 40);
   return Buffer.concat([cab, dados]);
+}
+// --- v87 ideias aprovadas: clima, surpresa, bloqueadas por usuario ---
+const CLIMAS_VOZ = {
+  animar: 'musicas animadas para festa hits alegres',
+  relaxar: 'musicas relaxantes calmas acusticas',
+  focar: 'musicas para focar estudar lofi instrumental',
+  treinar: 'musicas para treinar academia energia rock eletronica',
+  dormir: 'musicas calmas para dormir piano suave',
+  estudar: 'musicas para estudar focar lofi instrumental',
+  festa: 'musicas de festa hits para dancar',
+  chorar: 'musicas tristes emocionantes acusticas',
+  romantico: 'musicas romanticas apaixonadas',
+  dirigir: 'musicas para dirigir estrada rock classico',
+  jogar: 'musicas para jogar game eletronica energia',
+  churrasco: 'musicas para churrasco sertanejo pagode animado',
+};
+function consultaClima(clima) {
+  const chave = normalizarFala(clima || '');
+  return CLIMAS_VOZ[chave] || ('musicas para ' + chave);
+}
+// Bloqueadas: "essa nao" — nunca mais toca essa PARA A PESSOA.
+function normalizarBloqueadas(dados) {
+  const d = (dados && typeof dados === 'object') ? dados : {};
+  const usuarios = {};
+  if (d.usuarios && typeof d.usuarios === 'object') {
+    for (const [uid, lista] of Object.entries(d.usuarios)) {
+      const itens = (Array.isArray(lista && lista.itens) ? lista.itens : [])
+        .filter((i) => i && i.url)
+        .map((i) => ({ url: String(i.url), titulo: String(i.titulo || i.url).slice(0, 200),
+          bloqueadaEm: Number(i.bloqueadaEm) || 0 }));
+      if (uid) usuarios[String(uid)] = { itens: itens.slice(-200),
+        atualizadoEm: Number(lista && lista.atualizadoEm) || 0 };
+    }
+  }
+  return { usuarios, atualizadoEm: Number(d.atualizadoEm) || 0 };
+}
+function bloquearMusica(dados, userId, item, agora) {
+  const ts = Number(agora) || Date.now();
+  const d = normalizarBloqueadas(dados);
+  const uid = String(userId || '');
+  if (!uid || !item || !item.url) return { ok: false, dados: d };
+  const lista = d.usuarios[uid] || { itens: [], atualizadoEm: 0 };
+  if (!lista.itens.some((i) => i.url === String(item.url))) {
+    lista.itens.push({ url: String(item.url),
+      titulo: String(item.titulo || item.title || item.url).slice(0, 200), bloqueadaEm: ts });
+  }
+  lista.atualizadoEm = ts;
+  d.usuarios[uid] = lista;
+  d.atualizadoEm = ts;
+  return { ok: true, dados: d };
+}
+function musicaBloqueada(dados, userId, url) {
+  const lista = normalizarBloqueadas(dados).usuarios[String(userId || '')];
+  return !!(lista && url && lista.itens.some((i) => i.url === String(url)));
+}
+function mesclarBloqueadas(local, remoto) {
+  const a = normalizarBloqueadas(local), b = normalizarBloqueadas(remoto);
+  const usuarios = {};
+  for (const uid of new Set([...Object.keys(a.usuarios), ...Object.keys(b.usuarios)])) {
+    const porUrl = new Map();
+    for (const i of [...((a.usuarios[uid] || {}).itens || []),
+                     ...((b.usuarios[uid] || {}).itens || [])]) porUrl.set(i.url, i);
+    usuarios[uid] = { itens: [...porUrl.values()].slice(-200),
+      atualizadoEm: Math.max((a.usuarios[uid] || {}).atualizadoEm || 0,
+        (b.usuarios[uid] || {}).atualizadoEm || 0) };
+  }
+  return { usuarios, atualizadoEm: Math.max(a.atualizadoEm, b.atualizadoEm) };
+}
+// Surpresa: do gosto da pessoa (lista permanente, preferidas primeiro),
+// sem repetir as ultimas tocadas nem bloqueada.
+function escolherSurpresa(itens, urlsRecentes, bloqueadasUrls, rand) {
+  const recentes = new Set(urlsRecentes || []);
+  const bloqueadas = new Set(bloqueadasUrls || []);
+  const candidatos = ordenarPreferidas(itens || [])
+    .filter((i) => !recentes.has(i.tocarUrl || i.url) && !recentes.has(i.url) &&
+      !bloqueadas.has(i.url) && !bloqueadas.has(i.tocarUrl));
+  if (!candidatos.length) return null;
+  const r = typeof rand === 'function' ? rand : Math.random;
+  // Pesa pras preferidas: sorteia entre as 5 primeiras.
+  const topo = candidatos.slice(0, 5);
+  return topo[Math.floor(r() * topo.length)] || topo[0];
+}
+
+// --- v87 extras aprovados pelo senhor (tudo configuravel ligar/desligar) ---
+const EXTRAS_PADRAO = {
+  karaoke: true, duelo: true, genero: true, alarme: true, resumoNoite: true,
+  boasVindasMusica: true, aniversarioMusica: true, enqueteVoz: true,
+  sorteioVoz: true, avisaGalera: true, avisoLive: true, placarLive: true,
+  clipar: true, aniversariante: true, dedicar: true, quemOuvindo: true,
+  silencio: true, contagemLive: true, raid: true, adivinha: true,
+  batalhaBandas: true, musicaDoDia: true, radio: false,
+  crossfade: true, refrao: true, versao: true, descoberta: true,
+  filaInteligente: false, salvaSessao: true, musicaDoJogo: true, modoShow: true,
+};
+const EXTRAS_NOMES = {
+  karaoke: '🎤 Karaokê', duelo: '⚔️ Duelo de DJs', genero: '🎸 Modo gênero',
+  alarme: '⏰ Alarme musical', resumoNoite: '🌙 Resumo da noite',
+  boasVindasMusica: '👋 Boas-vindas com preferida',
+  aniversarioMusica: '🎂 Parabéns com música', enqueteVoz: '📊 Enquete por voz',
+  sorteioVoz: '🎁 Sorteio no voz', avisaGalera: '📣 Avisa a galera',
+  avisoLive: '🔴 Aviso de live', placarLive: '🏆 Placar da live',
+  clipar: '✂️ Clipar momento', aniversariante: '🎂 Do aniversariante',
+  dedicar: '💌 Dedicar música', quemOuvindo: '👂 Quem está ouvindo',
+  silencio: '🤫 Silêncio/volta', contagemLive: '⏳ Contagem da live',
+  raid: '🚨 Aviso de raid', adivinha: '❓ Adivinha a música',
+  batalhaBandas: '🎸 Batalha de bandas', musicaDoDia: '📅 Música do dia',
+  radio: '📻 Rádio do servidor', crossfade: '🎚️ Transição de DJ',
+  refrao: '🎯 Toca no refrão', versao: '🎸 Versão ao vivo/acústica',
+  descoberta: '🔭 Descoberta', filaInteligente: '🧠 Fila inteligente',
+  salvaSessao: '💾 Salva essa sessão', musicaDoJogo: '🎮 Música do jogo',
+  modoShow: '🎙️ Modo show',
+};
+function normalizarExtras(dados) {
+  const d = (dados && typeof dados === 'object') ? dados : {};
+  const cfg = (d.config && typeof d.config === 'object') ? d.config : {};
+  const config = {};
+  for (const k of Object.keys(EXTRAS_PADRAO)) {
+    config[k] = typeof cfg[k] === 'boolean' ? cfg[k] : EXTRAS_PADRAO[k];
+  }
+  const radioGrade = Array.isArray(d.radioGrade) ? d.radioGrade
+    .filter((g) => g && Number.isFinite(Number(g.hora)) && g.genero)
+    .map((g) => ({ hora: Math.max(0, Math.min(23, Math.floor(Number(g.hora)))),
+      genero: normalizarFala(g.genero).split(' ')[0] || 'rock' }))
+    .sort((a, b) => a.hora - b.hora) : [];
+  return {
+    config,
+    alarmes: Array.isArray(d.alarmes) ? d.alarmes.filter((a) => a && Number(a.ts) > 0).slice(-50) : [],
+    placarLive: (d.placarLive && typeof d.placarLive === 'object') ? d.placarLive : {},
+    adivinhaPlacar: (d.adivinhaPlacar && typeof d.adivinhaPlacar === 'object') ? d.adivinhaPlacar : {},
+    musicaDoDia: (d.musicaDoDia && typeof d.musicaDoDia === 'object') ? d.musicaDoDia : null,
+    clips: Array.isArray(d.clips) ? d.clips.slice(-500) : [],
+    radioGrade: radioGrade.length ? radioGrade : [
+      { hora: 6, genero: 'rock' }, { hora: 12, genero: 'pop' },
+      { hora: 18, genero: 'sertanejo' }, { hora: 22, genero: 'relax' }],
+  };
+}
+const GENEROS_VOZ = {
+  rock: 'rock classicos hits', metal: 'heavy metal hits', pop: 'pop hits atuais',
+  sertanejo: 'sertanejo hits', pagode: 'pagode hits', funk: 'funk hits',
+  rap: 'rap hip hop hits', eletronica: 'musica eletronica hits',
+  relax: 'musicas relaxantes calmas acusticas', mpb: 'mpb classicos',
+  gospel: 'gospel louvores', forro: 'forro hits', reggae: 'reggae hits',
+  jazz: 'jazz classicos', blues: 'blues classicos', anime: 'aberturas de anime',
+  games: 'musicas de jogos games trilha', lofi: 'lofi beats estudar',
+};
+function consultaGenero(genero) {
+  const chave = normalizarFala(genero || '').split(' ')[0];
+  return GENEROS_VOZ[chave] || ('musicas de ' + chave + ' hits');
+}
+function generoDaRadio(grade, hora) {
+  const g = (Array.isArray(grade) && grade.length ? grade : normalizarExtras(null).radioGrade)
+    .slice().sort((a, b) => a.hora - b.hora);
+  let atual = g[g.length - 1];
+  for (const item of g) if (Number(hora) >= item.hora) atual = item;
+  return atual ? atual.genero : 'rock';
+}
+// "alarme pras 7" / "7 e meia" / "19:30" / "daqui a 20 minutos"
+function parseAlarmeVoz(texto, agora) {
+  const t = normalizarFala(texto);
+  const base = new Date(Number(agora) || Date.now());
+  const daqui = t.match(/daqui a? ?(\d{1,3}) (minutos|minuto|min|horas|hora|h)\b/);
+  if (daqui) {
+    const n = Number(daqui[1]);
+    const ms = /hora|^h$/.test(daqui[2]) ? n * 3600000 : n * 60000;
+    return base.getTime() + ms;
+  }
+  const hm = t.match(/\b(?:pras?|para as|as|a|de)? ?(\d{1,2})(?:[:h ](\d{2}))?\b/);
+  if (!hm) return null;
+  let hora = Number(hm[1]);
+  let minuto = hm[2] ? Number(hm[2]) : (/e meia/.test(t) ? 30 : 0);
+  if (/da noite|a noite/.test(t) && hora < 12) hora += 12;
+  if (/da tarde/.test(t) && hora < 12) hora += 12;
+  if (hora > 23 || minuto > 59) return null;
+  const alvo = new Date(base);
+  alvo.setHours(hora, minuto, 0, 0);
+  if (alvo.getTime() <= base.getTime()) alvo.setDate(alvo.getDate() + 1);
+  return alvo.getTime();
+}
+function resumoNoiteDados(historico, pedidos, agora) {
+  const ts = Number(agora) || Date.now();
+  const corte = ts - 18 * 60 * 60 * 1000;
+  const tocadas = (historico || []).filter((h) => h && h.title &&
+    (!h.tocadaEm || Number(h.tocadaEm) >= corte));
+  const porMusica = new Map(), porPessoa = new Map();
+  for (const h of tocadas) {
+    porMusica.set(h.title, (porMusica.get(h.title) || 0) + 1);
+    if (h.pedidoPor) {
+      const atual = porPessoa.get(String(h.pedidoPor)) ||
+        { userId: String(h.pedidoPor), nome: h.pedidoPorNome || '', total: 0 };
+      atual.total++; porPessoa.set(String(h.pedidoPor), atual);
+    }
+  }
+  for (const p of ((pedidos && pedidos.pedidos) || [])) {
+    if (!p || Number(p.ts) < corte) continue;
+    const atual = porPessoa.get(String(p.userId)) ||
+      { userId: String(p.userId), nome: p.nome || '', total: 0 };
+    atual.total++; if (p.nome) atual.nome = p.nome;
+    porPessoa.set(String(p.userId), atual);
+  }
+  return {
+    totalTocadas: tocadas.length,
+    topMusicas: [...porMusica.entries()].map(([titulo, total]) => ({ titulo, total }))
+      .sort((a, b) => b.total - a.total).slice(0, 5),
+    topPessoas: [...porPessoa.values()].sort((a, b) => b.total - a.total).slice(0, 5),
+  };
+}
+function escolherMusicaDoDia(itens, dataStr) {
+  const lista = (itens || []).filter((i) => i && (i.titulo || i.title));
+  if (!lista.length) return null;
+  let hash = 0;
+  const chave = String(dataStr || '');
+  for (let i = 0; i < chave.length; i++) hash = ((hash * 31) + chave.charCodeAt(i)) >>> 0;
+  return lista[hash % lista.length];
+}
+function chuteAdivinha(chute, titulo) {
+  const c = normalizarFala(chute), t = normalizarFala(limparTituloBusca(titulo));
+  if (!c || !t || c.length < 3) return false;
+  if (t.includes(c) || c.includes(t)) return true;
+  const palavras = t.split(' ').filter((w) => w.length >= 4);
+  if (!palavras.length) return false;
+  const acertos = palavras.filter((w) => c.split(' ').includes(w)).length;
+  return acertos >= Math.max(1, Math.ceil(palavras.length / 2));
+}
+function vencedorVotacao(opcoes, votos) {
+  const contagem = (opcoes || []).map((_, i) =>
+    Object.values(votos || {}).filter((v) => Number(v) === i).length);
+  let vencedor = 0;
+  contagem.forEach((n, i) => { if (n > contagem[vencedor]) vencedor = i; });
+  return { vencedor, contagem };
+}
+function placarOrdenado(dados) {
+  return Object.entries(dados || {})
+    .map(([userId, d]) => ({ userId, nome: (d && d.nome) || '', total: Number(d && d.total) || 0 }))
+    .filter((x) => x.total > 0).sort((a, b) => b.total - a.total).slice(0, 10);
+}
+// Linha do stderr do ffmpeg/yt-dlp: aviso normal x erro de verdade.
+function classificarLinhaStderr(linha) {
+  const t = String(linha || '');
+  if (/estimating duration|invalid data found when processing input|non-monotonous|timestamp|deprecated|warning|option .* not found|does not contain|parser not found|consider increasing|unable to|error parsing|moov atom not found|connection (reset|timed out)|http error 4|403|429|sign in to confirm|video unavailable|private video|members-only|age.restricted/i.test(t)) {
+    // Indisponivel/403 do video e problema da faixa, nao do PC: nao alarma.
+    return 'ignorar';
+  }
+  if (/\berror\b|failed|no such file|permission denied|invalid argument|could not|unable to open/i.test(t)) return 'erro';
+  return 'ignorar';
+}
+// Letra sincronizada (LRC) do LRCLIB: [{seg, texto}]
+function parseLetraSincronizada(lrc) {
+  const linhas = [];
+  for (const linha of String(lrc || '').split(/\r?\n/)) {
+    const m = linha.match(/\[(\d+):(\d+(?:\.\d+)?)\]\s*(.*)$/);
+    if (m) linhas.push({ seg: Number(m[1]) * 60 + Number(m[2]), texto: m[3].trim() });
+  }
+  return linhas.sort((a, b) => a.seg - b.seg);
+}
+
+// Fila inteligente: revezamento — quem pediu muito espera a vez dos outros.
+// Round-robin por pedidoPor, preservando a ordem dentro de cada pessoa.
+function filaInteligenteOrdenar(queue) {
+  const porPessoa = new Map();
+  for (const t of (queue || [])) {
+    const chave = String((t && t.pedidoPor) || 'sem-dono');
+    if (!porPessoa.has(chave)) porPessoa.set(chave, []);
+    porPessoa.get(chave).push(t);
+  }
+  const filas = [...porPessoa.values()];
+  const saida = [];
+  let restam = true;
+  while (restam) {
+    restam = false;
+    for (const fila of filas) {
+      if (fila.length) { saida.push(fila.shift()); restam = true; }
+    }
+  }
+  return saida;
+}
+// "Toca no refrao": parte boa estimada (sem analise de audio, honesto):
+// ~32% da musica, entre 25s e 75s.
+function posicaoRefrao(duracaoSeg) {
+  const d = Number(duracaoSeg) || 0;
+  if (d <= 60) return Math.max(5, Math.floor(d * 0.3));
+  return Math.max(25, Math.min(75, Math.floor(d * 0.32)));
+}
+function consultaDescoberta(tipo, decada) {
+  if (tipo === 'lancamentos') return 'lancamentos musicais novos hits ' + new Date().getFullYear();
+  if (tipo === 'decada') return 'classicos dos anos ' + (decada || '2000') + ' hits';
+  if (tipo === 'classicos') return 'classicos eternos hits de todos os tempos';
+  return 'musicas novas desconhecidas boas descoberta';
 }
 // [v83-final-core-fim]
 
@@ -992,7 +1659,8 @@ function aplicarVolume(session) {
   const r = session && session.resource;
   if (r && r.volume && typeof r.volume.setVolume === 'function') {
     const base = volumeEfetivo(session);
-    const v = session.mutado ? 0 : volumeModoLive(base, !!session.donoFalando, !!session.modoLive);
+    const v = (session.mutado ? 0 : volumeModoLive(base, !!session.donoFalando, !!session.modoLive)) *
+      (typeof session.fadeFator === 'number' ? session.fadeFator : 1); // crossfade DJ
     try { r.volume.setVolume(v / 100); } catch (_) {}
   }
 }
@@ -1167,6 +1835,9 @@ const errosRepetidos = new Map();
 function contarErroRepetido(texto) {
   const m = String(texto || '').match(/^\[([A-Z][A-Z0-9 _-]{1,30})\]/);
   if (!m || m[1] === 'AVISO-ERRO') return;
+  // Etiquetas de ferramenta de musica: linha solta nao vira aviso de
+  // "erro repetido" (v87); falta de ferramenta tem aviso proprio.
+  if (['FFMPEG', 'YTDLP', 'PROMO', 'AUDIO', 'VOZ'].includes(m[1])) return;
   const agora = Date.now();
   const lista = (errosRepetidos.get(m[1]) || []).filter((t) => agora - t < 10 * 60 * 1000);
   lista.push(agora);
@@ -1288,6 +1959,31 @@ function agendarRetentativaAuto(guildId, session) {
   if (session.autoRetryTimer.unref) session.autoRetryTimer.unref();
 }
 
+// Transicao de DJ: fade-in ao comecar e fade-out nos ultimos segundos
+// (aproximacao honesta: um player so, sem sobrepor duas musicas).
+function iniciarCrossfade(session) {
+  if (session.fadeTimer) { clearInterval(session.fadeTimer); session.fadeTimer = null; }
+  session.fadeFator = 1;
+  if (typeof extraLigado !== 'function' || !extraLigado('crossfade')) return;
+  const inicio = Date.now();
+  session.fadeFator = 0.15;
+  aplicarVolume(session);
+  session.fadeTimer = setInterval(() => {
+    if (!session.current) { clearInterval(session.fadeTimer); session.fadeTimer = null; return; }
+    const decorrido = (Date.now() - inicio) / 1000;
+    const pos = posicaoAtualSegundos(session);
+    const dur = Number(session.current.duration) || 0;
+    let fator = Math.min(1, 0.15 + decorrido / 3); // sobe em ~3s
+    if (dur > 20 && dur - pos < 4 && dur - pos > 0) {
+      fator = Math.min(fator, Math.max(0.1, (dur - pos) / 4)); // desce no fim
+    }
+    if (Math.abs(fator - session.fadeFator) > 0.03) {
+      session.fadeFator = fator;
+      aplicarVolume(session);
+    }
+  }, 400);
+  if (session.fadeTimer.unref) session.fadeTimer.unref();
+}
 function playNext(guildId) {
   const session = sessions.get(guildId);
   if (!session || session.advancing) return;
@@ -1304,6 +2000,9 @@ function playNext(guildId) {
   }
   session.fimNatural = false;
   session.votosPular = new Set();
+  if (typeof extraLigado === 'function' && extraLigado('filaInteligente') && session.queue.length > 2) {
+    session.queue = filaInteligenteOrdenar(session.queue); // revezamento
+  }
   const track = session.queue.shift();
   if (session.current) session.tocadas = (session.tocadas || 0) + 1;
   session.current = track || null;
@@ -1366,7 +2065,7 @@ function playNext(guildId) {
     ...(session.currentOffset > 3 ? ['-ss', String(Math.floor(session.currentOffset))] : []),
     '-i', 'pipe:0',
     '-analyzeduration', '0',
-    '-loglevel', 'warning',
+    '-loglevel', 'error', // v87: warning do ffmpeg (estimating duration etc.) nao e erro; era isso que disparava o aviso repetido
     '-f', 's16le',
     '-ar', '48000',
     '-ac', '2',
@@ -1377,8 +2076,35 @@ function playNext(guildId) {
   session.ffmpeg = ffmpeg;
 
   ytdlp.stdout.pipe(ffmpeg.stdin);
-  ytdlp.stderr.on('data', (d) => console.error('[YTDLP] ' + d.toString().trim()));
-  ffmpeg.stderr.on('data', (d) => console.error('[FFMPEG] ' + d.toString().trim()));
+  // v87 (print do senhor 00:45): o stderr do ffmpeg/yt-dlp traz avisos
+  // normais a cada musica; jogar cada pedaco no console.error fazia o
+  // contador de "erro repetido" disparar (FFMPEG 5x em 10min) mesmo com a
+  // musica tocando. Agora so linha de erro de verdade entra no log, uma
+  // vez por faixa; o resto fica guardado e so aparece se a faixa cair.
+  const stderrGuardado = { ffmpeg: [], ytdlp: [] };
+  const ouvirStderr = (proc, etiqueta) => {
+    let resto = '';
+    proc.stderr.on('data', (d) => {
+      resto += d.toString();
+      const linhas = resto.split(/\r?\n/);
+      resto = linhas.pop() || '';
+      for (const linha of linhas) {
+        const limpa = linha.trim();
+        if (!limpa) continue;
+        if (classificarLinhaStderr(limpa) === 'erro') {
+          if (!stderrGuardado[etiqueta].includes(limpa)) {
+            stderrGuardado[etiqueta].push(limpa);
+            console.error('[' + etiqueta.toUpperCase() + '] ' + limpa.slice(0, 300));
+          }
+        } else if (stderrGuardado[etiqueta].length < 5) {
+          stderrGuardado[etiqueta].push(limpa.slice(0, 200));
+        }
+      }
+    });
+  };
+  ouvirStderr(ytdlp, 'ytdlp');
+  ouvirStderr(ffmpeg, 'ffmpeg');
+  session.stderrUltimaFaixa = stderrGuardado;
   ytdlp.on('error', (err) => { console.error('[ERRO YTDLP]', err.message); avisoErroSistema('falta-ytdlp', 'Nao consigo tocar musica porque falta uma ferramenta neste PC.', ['Instalar o yt-dlp neste PC (o instalador do Golem faz isso)', 'Depois reiniciar o Golem']); });
   ffmpeg.on('error', (err) => { console.error('[ERRO FFMPEG]', err.message); avisoErroSistema('falta-ffmpeg', 'Nao consigo tocar musica porque falta uma ferramenta neste PC.', ['Instalar o ffmpeg neste PC (o instalador do Golem faz isso)', 'Depois reiniciar o Golem']); });
   ffmpeg.stdin.on('error', () => {});
@@ -1402,6 +2128,28 @@ function playNext(guildId) {
   aplicarVolume(session);
   session.advancing = false;
   session.player.play(resource);
+  iniciarCrossfade(session); // transicao de DJ (fade in/out, configuravel)
+  if (session.modoShow && session.textChannel) {
+    enviarTemporario(session.textChannel, '🎙️ **E agora, senhoras e senhores:** **' +
+      track.title + '**' + (track.pedidoPorNome ? ', pedido por **' + track.pedidoPorNome + '**' : '') +
+      '! Aumenta o som! 🔊', TEMPO_AVISO.medio).catch(() => {});
+    if (session.queue.length >= 2 && typeof abrirVotacaoExtras === 'function' &&
+        session.modoShowVotacaoUrl !== track.url) {
+      session.modoShowVotacaoUrl = track.url;
+      const guildShow = client.guilds.cache.get(guildId);
+      if (guildShow) {
+        abrirVotacaoExtras(session, guildShow, 'duelo',
+          '🎙️ Modo show — a galera escolhe a próxima!',
+          session.queue.slice(0, 2).map((t) => t.title.slice(0, 80)), 60,
+          async (vencedor) => {
+            const [a, b] = session.queue.splice(0, 2);
+            session.queue = [...(vencedor === 0 ? [a, b] : [b, a]), ...session.queue];
+            saveQueueState(guildId);
+            enviarPainelMusica(session, session.current);
+          }).catch(() => {});
+      }
+    }
+  }
 }
 
 // Avisos de musica ("Tocando agora", fila acabou...) vao sempre pro
@@ -4824,6 +5572,7 @@ client.on('messageCreate', async (message) => {
     }
   } catch (e) {}
   try { registrarXp(message); } catch (e) {}
+  try { if (typeof extrasMensagem === 'function') extrasMensagem(message); } catch (e) {}
 
   // Sem organizador automatico (pedido do Pedro): mensagem fica onde foi
   // postada. Nada de mover/apagar por assunto/canal.
@@ -5752,6 +6501,20 @@ async function verificarAniversarios() {
   const aniversariantes = aniversariantesDoDia(aniversariosDados, agora);
   for (const guild of client.guilds.cache.values()) {
     for (const a of aniversariantes) await postarParabens(guild, a.id, a.nome).catch(() => {});
+    // v87: parabens com musica (preferida do aniversariante ou parabens)
+    try {
+      if (aniversariantes.length && typeof extraLigado === 'function' && extraLigado('aniversarioMusica')) {
+        const sessionAniv = sessions.get(guild.id);
+        if (sessionAniv && sessionAniv.voiceChannelId) {
+          const pessoa = aniversariantes[0];
+          const pref = musicaPreferida(itensListaPermanente(pessoa.id));
+          const tracks = pref
+            ? [{ title: pref.titulo, url: pref.tocarUrl || pref.url, thumbnail: pref.thumbnail || null }]
+            : (await resolveTracks('parabens pra voce aniversario')).slice(0, 1);
+          enfileirarExtras(sessionAniv, guild, tracks, pessoa.id, pessoa.nome, true);
+        }
+      }
+    } catch (e) {}
     // Aniversario do servidor
     if (guild.createdAt && ehAniversarioHoje(
         { dia: guild.createdAt.getDate(), mes: guild.createdAt.getMonth() + 1 }, agora)) {
@@ -5837,6 +6600,21 @@ if (!SO_PC) {
     }
     const log = canalPorNome(member.guild, /so-para-adm|so para adm/);
     if (log) enviarComPrioridade(log, '📥 **' + member.user.username + '** entrou no servidor.', 'silencioso').catch(() => {});
+    // v87: boas-vindas com a musica preferida (se a pessoa ja tem lista)
+    try {
+      if (typeof extraLigado === 'function' && extraLigado('boasVindasMusica')) {
+        const pref = musicaPreferida(itensListaPermanente(member.id));
+        const sessionBV = sessions.get(member.guild.id);
+        if (pref && sessionBV && sessionBV.voiceChannelId) {
+          enfileirarExtras(sessionBV, member.guild,
+            [{ title: pref.titulo, url: pref.tocarUrl || pref.url, thumbnail: pref.thumbnail || null }],
+            member.id, member.user.username, false);
+          const canalBV = canalTextoExtras(sessionBV, member.guild);
+          if (canalBV) enviarComPrioridade(canalBV, '👋 Bem-vindo de volta, <@' + member.id +
+            '>! Coloquei sua preferida **' + pref.titulo + '** na fila. 🎵', 'normal').catch(() => {});
+        }
+      }
+    } catch (e) {}
   });
   client.on('guildMemberRemove', async (member) => {
     if (!instanciaAtiva) return;
@@ -5899,14 +6677,17 @@ if (!SO_PC) {
       const r = await fetch('https://decapi.me/twitch/uptime/golem_sinistro');
       const txt = (await r.text()).trim();
       const aoVivo = !/offline/i.test(txt);
-      if (aoVivo && !estavaAoVivo) {
+      if (aoVivo && !estavaAoVivo && (typeof extraLigado !== 'function' || extraLigado('avisoLive'))) {
         for (const guild of client.guilds.cache.values()) {
           const embedLive = embedSimples(0x9146ff, '🔴 Golem_Sinistro ta AO VIVO!',
             'Corre pra live: https://www.twitch.tv/golem_sinistro\nConvite do servidor: https://discord.gg/Ju4mTxDAFh');
+          const botoesLive = [new ActionRowBuilder().addComponents(
+            new ButtonBuilder().setLabel('▶️ Assistir na Twitch').setStyle(ButtonStyle.Link)
+              .setURL('https://www.twitch.tv/golem_sinistro'))];
           const canal = canalPorNome(guild, /notifica/);
-          if (canal) enviarComPrioridade(canal, { embeds: [embedLive] }, 'normal').catch(() => {});
+          if (canal) enviarComPrioridade(canal, { embeds: [embedLive], components: botoesLive }, 'normal').catch(() => {});
           const anuncios = canalPorNome(guild, /anuncios/);
-          if (anuncios) enviarComPrioridade(anuncios, { content: '@everyone 🔴 **LIVE COMECOU!**', embeds: [embedLive] }, 'importante').catch(() => {});
+          if (anuncios) enviarComPrioridade(anuncios, { content: '@everyone 🔴 **LIVE COMECOU!**', embeds: [embedLive], components: botoesLive }, 'importante').catch(() => {});
         }
       }
       estavaAoVivo = aoVivo;
@@ -5922,14 +6703,17 @@ if (!SO_PC) {
       const r = await fetch('https://www.tiktok.com/@golem_sinistrotwitch/live', { headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' } });
       const html = await r.text();
       const aoVivo = /"isLive":true|"liveRoomStatus":1/.test(html);
-      if (aoVivo && !estavaAoVivoTikTok) {
+      if (aoVivo && !estavaAoVivoTikTok && (typeof extraLigado !== 'function' || extraLigado('avisoLive'))) {
         for (const guild of client.guilds.cache.values()) {
           const embedLive = embedSimples(0x000000, '🔴 Golem_Sinistro ta AO VIVO no TikTok!',
             'Corre pra live: https://www.tiktok.com/@golem_sinistrotwitch/live\nConvite do servidor: https://discord.gg/Ju4mTxDAFh');
+          const botoesLive = [new ActionRowBuilder().addComponents(
+            new ButtonBuilder().setLabel('▶️ Assistir no TikTok').setStyle(ButtonStyle.Link)
+              .setURL('https://www.tiktok.com/@golem_sinistrotwitch/live'))];
           const canal = canalPorNome(guild, /notifica/);
-          if (canal) enviarComPrioridade(canal, { embeds: [embedLive] }, 'normal').catch(() => {});
+          if (canal) enviarComPrioridade(canal, { embeds: [embedLive], components: botoesLive }, 'normal').catch(() => {});
           const anuncios = canalPorNome(guild, /anuncios/);
-          if (anuncios) enviarComPrioridade(anuncios, { content: '@everyone 🔴 **LIVE NO TIKTOK COMECOU!**', embeds: [embedLive] }, 'importante').catch(() => {});
+          if (anuncios) enviarComPrioridade(anuncios, { content: '@everyone 🔴 **LIVE NO TIKTOK COMECOU!**', embeds: [embedLive], components: botoesLive }, 'importante').catch(() => {});
         }
       }
       estavaAoVivoTikTok = aoVivo;
@@ -6341,10 +7125,11 @@ async function buscarLetra(titulo) {
     { headers: { 'User-Agent': 'GolemBot (criado por Pedrao_PH)' } });
   if (!resp.ok) throw new Error('servico de letra respondeu ' + resp.status);
   const lista = await resp.json();
-  const achada = (Array.isArray(lista) ? lista : []).find((x) => x && x.plainLyrics);
+  const achada = (Array.isArray(lista) ? lista : []).find((x) => x && (x.plainLyrics || x.syncedLyrics));
   if (!achada) return null;
   return { titulo: (achada.artistName ? achada.artistName + ' - ' : '') + (achada.trackName || limpo),
-           letra: String(achada.plainLyrics) };
+           letra: String(achada.plainLyrics || ''),
+           sincronizada: String(achada.syncedLyrics || '') };
 }
 async function buscarParecida(track) {
   const consulta = consultaParecida(track && track.title);
@@ -6424,6 +7209,8 @@ async function garantirEscuta(session, guild) {
   return true;
 }
 const escutandoUsuario = new Set();
+const esperandoTrecho = new Map();
+const dmTocando = new Map(); // token -> musica da DM 'tocando agora' // guild:user -> quando pediu 'que musica e essa'
 async function escutarPedidoVoz(session, guild, userId) {
   const chave = guild.id + ':' + userId;
   if (escutandoUsuario.has(chave)) return;
@@ -6449,8 +7236,19 @@ async function escutarPedidoVoz(session, guild, userId) {
     if (pcm.length < 48000) return; // fala curta demais: ignora
     const texto = await transcreverFala(pcm);
     if (!texto) return;
-    const cmd = parseComandoVoz(texto); // so age com "golem ..."
-    if (!cmd) return;
+    let cmd = parseComandoVoz(texto); // so age com "golem ..."
+    if (!cmd && /\b(golem|golan|golin|gollen|go lem|goli)\b/i.test(normalizarFala(texto))) {
+      cmd = await interpretarComandoVozIA(texto); // IA gratuita interpreta o resto
+      if (cmd) console.log('[VOZ-IA] Entendi "' + texto + '" como ' + cmd.acao);
+    }
+    if (!cmd) {
+      const espera = esperandoTrecho.get(chave);
+      if (espera && Date.now() - espera < 45000) {
+        esperandoTrecho.delete(chave);
+        await procurarPorTrechoCantado(session, guild, userId, texto);
+      }
+      return;
+    }
     await executarComandoVoz(session, guild, userId, cmd);
   } finally {
     escutandoUsuario.delete(chave);
@@ -6461,11 +7259,119 @@ async function escutarPedidoVoz(session, guild, userId) {
 // (System.Speech, pt-BR se instalado). Sem nenhum dos dois: avisa claro
 // o que falta, nunca finge que entendeu.
 function acharWhisper() {
+  const pastas = [__dirname, path.join(__dirname, 'whisper'),
+    path.join(__dirname, 'whisper', 'Release')];
   const nomes = ['whisper-cli.exe', 'main.exe', 'whisper-cli', 'main'];
-  const exe = nomes.map((n) => path.join(__dirname, n)).find((c) => fs.existsSync(c));
+  let exe = null;
+  for (const pasta of pastas) {
+    exe = nomes.map((n) => path.join(pasta, n)).find((c) => fs.existsSync(c));
+    if (exe) break;
+  }
   if (!exe) return null;
-  const modelo = fs.readdirSync(__dirname).find((n) => /^ggml.*\.bin$/i.test(n));
-  return modelo ? { exe, modelo: path.join(__dirname, modelo) } : null;
+  for (const pasta of pastas) {
+    try {
+      const modelo = fs.readdirSync(pasta).find((n) => /^ggml.*\.bin$/i.test(n));
+      if (modelo) return { exe, modelo: path.join(pasta, modelo) };
+    } catch (_) {}
+  }
+  return null;
+}
+// Reconhecedor de fala GRATUITO (whisper.cpp, licenca MIT; modelo Whisper
+// da OpenAI, licenca MIT): o programa vai junto no pacote/instalador e o
+// modelo (57 MB) o proprio Golem baixa sozinho na primeira vez, direto da
+// fonte oficial. Ninguem instala nada na mao. Atualizacao automatica traz
+// este codigo, entao PC antigo tambem ganha o reconhecedor sozinho.
+const WHISPER_ZIP_URL = 'https://github.com/ggml-org/whisper.cpp/releases/download/v1.8.3/whisper-bin-x64.zip';
+const WHISPER_MODELO_URL = 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_1.bin';
+const WHISPER_MODELO_NOME = 'ggml-base-q5_1.bin';
+let baixandoReconhecedor = null;
+let ultimaTentativaReconhecedor = 0;
+function baixarArquivo(url, destino) {
+  return new Promise((resolve, reject) => {
+    const https = require('https');
+    const seguir = (u, voltas) => {
+      https.get(u, { headers: { 'User-Agent': 'GolemBot' } }, (res) => {
+        if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location) {
+          res.resume();
+          if (voltas > 6) return reject(new Error('redirecionamento demais'));
+          return seguir(res.headers.location, voltas + 1);
+        }
+        if (res.statusCode !== 200) { res.resume(); return reject(new Error('HTTP ' + res.statusCode)); }
+        const tmp = destino + '.baixando';
+        const arq = fs.createWriteStream(tmp);
+        res.pipe(arq);
+        arq.on('finish', () => arq.close(() => {
+          try { fs.renameSync(tmp, destino); resolve(); }
+          catch (e) { reject(e); }
+        }));
+        arq.on('error', reject);
+        res.on('error', reject);
+      }).on('error', reject);
+    };
+    seguir(url, 0);
+  });
+}
+async function garantirReconhecedor() {
+  const pronto = acharWhisper();
+  if (pronto) return pronto;
+  if (process.platform !== 'win32') return null;
+  if (baixandoReconhecedor) return baixandoReconhecedor;
+  if (Date.now() - ultimaTentativaReconhecedor < 10 * 60 * 1000) return null;
+  ultimaTentativaReconhecedor = Date.now();
+  baixandoReconhecedor = (async () => {
+    try {
+      const pasta = path.join(__dirname, 'whisper');
+      fs.mkdirSync(pasta, { recursive: true });
+      const exe = path.join(pasta, 'whisper-cli.exe');
+      if (!fs.existsSync(exe)) {
+        console.log('[VOZ] Baixando o reconhecedor de fala gratuito (programa)...');
+        const zip = path.join(pasta, 'whisper-bin-x64.zip');
+        await baixarArquivo(WHISPER_ZIP_URL, zip);
+        const r = await rodarComando('powershell',
+          ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command',
+           "Expand-Archive -LiteralPath '" + zip.replace(/'/g, "''") +
+           "' -DestinationPath '" + pasta.replace(/'/g, "''") + "' -Force"], 120000);
+        if (!r.ok) throw new Error('nao consegui abrir o pacote do reconhecedor');
+        const release = path.join(pasta, 'Release');
+        if (fs.existsSync(release)) {
+          for (const nome of fs.readdirSync(release)) {
+            try { fs.renameSync(path.join(release, nome), path.join(pasta, nome)); } catch (_) {}
+          }
+        }
+        try { fs.unlinkSync(zip); } catch (_) {}
+      }
+      const modelo = path.join(pasta, WHISPER_MODELO_NOME);
+      if (!fs.existsSync(modelo)) {
+        console.log('[VOZ] Baixando o modelo de fala em portugues (57 MB, uma vez so)...');
+        await baixarArquivo(WHISPER_MODELO_URL, modelo);
+      }
+      const w = acharWhisper();
+      if (w) console.log('[VOZ] Reconhecedor de fala pronto neste PC.');
+      return w;
+    } catch (e) {
+      console.error('[VOZ] Nao consegui baixar o reconhecedor:', e.message);
+      return null;
+    } finally {
+      baixandoReconhecedor = null;
+    }
+  })();
+  return baixandoReconhecedor;
+}
+// O whisper quer audio 16 kHz mono; o Discord entrega 48 kHz stereo.
+function pcmPara16kMono(pcm) {
+  const amostras = Math.floor(pcm.length / 4);
+  const saida = Buffer.alloc(Math.floor(amostras / 3) * 2);
+  let j = 0;
+  for (let i = 0; i + 2 < amostras; i += 3) {
+    let soma = 0;
+    for (let k = 0; k < 3; k++) {
+      const idx = (i + k) * 4;
+      soma += pcm.readInt16LE(idx) + pcm.readInt16LE(idx + 2);
+    }
+    saida.writeInt16LE(Math.max(-32768, Math.min(32767, Math.round(soma / 6))), j);
+    j += 2;
+  }
+  return saida;
 }
 function rodarComando(cmd, args, timeoutMs) {
   return new Promise((resolve) => {
@@ -6482,11 +7388,12 @@ async function transcreverFala(pcm) {
   const wavPath = path.join(__dirname, 'voz-temp-' + Date.now() + '-' +
     Math.floor(Math.random() * 1e6) + '.wav');
   try {
-    fs.writeFileSync(wavPath, montarWav(pcm, 48000, 2));
-    const whisper = acharWhisper();
+    fs.writeFileSync(wavPath, montarWav(pcmPara16kMono(pcm), 16000, 1));
+    const whisper = await garantirReconhecedor();
     if (whisper) {
       const r = await rodarComando(whisper.exe,
-        ['-m', whisper.modelo, '-f', wavPath, '-l', 'pt', '-nt', '-np'], 60000);
+        ['-m', whisper.modelo, '-f', wavPath, '-l', 'pt', '-nt', '-np',
+         '--prompt', 'Golem, tocar, coloca, proxima, pula, pausa, continua, para, anterior, guarda essa, minha lista, preferida, da preferencia, volume, parecida, embaralha, repete, letra, historico, ranking, fila, automatico, surpresa, de novo, essa nao, ajuda, animar, relaxar, daqui a pouco, karaoke, duelo, so rock, alarme, resumo da noite, aniversariante, dedica, quem ta ouvindo, silencio, volta, enquete, sorteia, avisa a galera, raid, contagem, adivinha, batalha, musica do dia, clipa, placar da live, radio'], 60000);
       const texto = String(r.saida || '').replace(/\[[^\]]*\]/g, ' ').trim();
       if (texto) return texto;
       console.error('[VOZ] whisper nao transcreveu:', String(r.erro || '').slice(0, 300));
@@ -6511,19 +7418,767 @@ async function transcreverFala(pcm) {
       if (texto) return texto;
       avisoErroSistema('pedido-voz-sem-reconhecedor',
         'O pedido por voz esta ligado, mas nao consegui transcrever a fala neste PC.',
-        ['Instalar o reconhecimento de fala em portugues (pt-BR) do Windows, ou',
-         'Colocar o whisper.cpp gratuito na pasta do bot (whisper-cli.exe + modelo ggml*.bin)',
+        ['Conferir a internet deste PC: o Golem baixa o reconhecedor gratuito sozinho',
+         'Ele tenta de novo sozinho em alguns minutos, sem ninguem instalar nada na mao',
          'Enquanto isso, o resto do Golem funciona normal']);
       return null;
     }
     avisoErroSistema('pedido-voz-sem-reconhecedor',
       'O pedido por voz esta ligado, mas nao achei reconhecedor gratuito neste PC.',
-      ['Colocar o whisper.cpp gratuito na pasta do bot (whisper-cli + modelo ggml*.bin)']);
+      ['Neste sistema o reconhecedor automatico ainda nao entra; o resto funciona normal']);
     return null;
   } finally {
     try { fs.unlinkSync(wavPath); } catch (_) {}
   }
 }
+// Reserva gratuita: frase com "golem" que nenhuma regra casou vai pra
+// IA que ja existe no bot (Groq, senao Gemini — camadas gratuitas, sem
+// chave nova) interpretar a intencao. Resposta validada por
+// validarComandoVozIA: acao desconhecida = ignora.
+async function interpretarComandoVozIA(texto) {
+  const prompt =
+    'Voce interpreta comandos de voz de um bot de musica do Discord. ' +
+    'A pessoa falou: "' + String(texto || '').slice(0, 300) + '". ' +
+    'Responda SOMENTE um JSON {"acao":"...","pedido":"...","valor":numero,"direcao":1,"mutado":true,"modo":"musica","ligado":true,"segundos":10} com os campos que fizerem sentido. ' +
+    'Acoes possiveis: ' + ACOES_VOZ_IA.join(', ') + '. ' +
+    'tocar/preferenciaMusica levam "pedido" com artista/musica. volume leva "valor" 0-400. ' +
+    'Se nao for comando de musica, responda {"acao":"nenhuma"}.';
+  try {
+    if (GROQ_API_KEY) {
+      for (const model of GROQ_MODELS) {
+        const resp = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + GROQ_API_KEY },
+          body: JSON.stringify({ model, temperature: 0, max_tokens: 200,
+            messages: [{ role: 'user', content: prompt }] }),
+        }).catch(() => null);
+        if (!resp || !resp.ok) continue;
+        const data = await resp.json().catch(() => null);
+        const cmd = validarComandoVozIA(data && data.choices && data.choices[0] &&
+          data.choices[0].message && data.choices[0].message.content);
+        if (cmd) return cmd;
+      }
+    }
+    if (GEMINI_API_KEY) {
+      for (const model of GEMINI_MODELS) {
+        const resp = await fetch(
+          'https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_API_KEY },
+            body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] }),
+          }).catch(() => null);
+        if (!resp || !resp.ok) continue;
+        const data = await resp.json().catch(() => null);
+        const textoIa = data && data.candidates && data.candidates[0] &&
+          data.candidates[0].content && data.candidates[0].content.parts
+          ? data.candidates[0].content.parts.map((x) => x.text || '').join('') : '';
+        const cmd = validarComandoVozIA(textoIa);
+        if (cmd) return cmd;
+      }
+    }
+  } catch (e) { console.error('[VOZ-IA]', e.message); }
+  return null;
+}
+// Toca itens da lista permanente de quem falou. preferencia=true joga
+// pra FRENTE da fila (toca assim que a atual acabar; se a atual e de
+// quem pediu/chefe ou nao tem nada, comeca ja e a atual volta depois).
+async function tocarItensListaVoz(session, guild, userId, nome, chefe, itens, preferencia, rotulo) {
+  const avisar = (texto) => {
+    if (session.textChannel) enviarTemporario(session.textChannel, texto, TEMPO_AVISO.curto).catch(() => {});
+  };
+  if (!itens.length) {
+    avisar('🎙️ Sua lista ta vazia, **' + nome + '**. Fala "Golem, guarda essa" pra guardar a que esta tocando.');
+    return;
+  }
+  const tracks = [];
+  for (const item of itens) {
+    if (musicaBloqueada(bloqueadasDados, userId, item.url) ||
+        musicaBloqueada(bloqueadasDados, userId, item.tocarUrl)) continue;
+    const reg = registrarTocadaLista(listaPermanenteDados, userId, item.id, Date.now());
+    if (reg.ok) listaPermanenteDados = reg.dados;
+    if (item.tipo === 'playlist') {
+      try { tracks.push(...await resolveTracks(item.url)); } catch (_) {}
+    } else {
+      tracks.push({ title: item.titulo, url: item.tocarUrl || item.url, thumbnail: item.thumbnail });
+    }
+    if (tracks.length >= MAX_PLAYLIST) break;
+  }
+  persistirListaPermanente();
+  if (!tracks.length) { avisar('🎙️ Nao consegui ler sua lista agora, **' + nome + '**.'); return; }
+  tracks.forEach((t) => { t.pedidoPor = userId; t.pedidoPorNome = nome; });
+  registrarPedido(userId, nome);
+  const podePular = !session.current || !session.current.pedidoPor ||
+    session.current.pedidoPor === userId || chefe;
+  if (preferencia && session.current && !podePular) {
+    session.queue = [...tracks, ...session.queue];
+    saveQueueState(guild.id);
+    enviarPainelMusica(session, session.current);
+    avisar('⭐ Preferencia dada, **' + nome + '**: ' + rotulo + ' (' + tracks.length +
+      ' musica(s)) na frente da fila, toca assim que a atual acabar.');
+    return;
+  }
+  if (session.current && (preferencia || podePular)) {
+    session.queue = [...tracks, session.current, ...session.queue];
+    saveQueueState(guild.id);
+    session.trocaManual = true;
+    session.player.stop();
+    avisar('⭐ ' + rotulo + ' de **' + nome + '** tocando agora (' + tracks.length + ' musica(s)). A anterior volta depois.');
+    return;
+  }
+  const estavaParado = !session.current && !session.queue.length;
+  session.queue.push(...tracks);
+  saveQueueState(guild.id);
+  avisar('🎙️ ' + rotulo + ' de **' + nome + '** (' + tracks.length + ' musica(s))' +
+    (estavaParado ? ' tocando.' : ' na fila.'));
+  if (estavaParado) playNext(guild.id);
+  else enviarPainelMusica(session, session.current);
+}
+// ===== v87 extras aprovados: karaoke, duelo, genero, alarme, resumo,
+// boas-vindas c/ preferida, aniversario, enquete/sorteio por voz, avisa a
+// galera, aviso de live c/ botao, placar da live, clipar, aniversariante,
+// dedicar, quem esta ouvindo, silencio/volta, contagem, raid, adivinha,
+// batalha de bandas, musica do dia e radio do servidor. Tudo configuravel
+// ligar/desligar no Menu > Extras (so chefes). Nada existente removido. =====
+const extrasPath = path.join(__dirname, 'extras.json');
+let extrasDados = (() => {
+  try { return normalizarExtras(JSON.parse(fs.readFileSync(extrasPath, 'utf8'))); }
+  catch (_) { return normalizarExtras(null); }
+})();
+function salvarExtras() {
+  try { fs.writeFileSync(extrasPath, JSON.stringify(extrasDados, null, 1)); } catch (_) {}
+}
+function extraLigado(nome) { return extrasDados.config[nome] !== false; }
+function canalTextoExtras(session, guild) {
+  return (session && session.textChannel) || canalDeMusica(guild) ||
+    canalPorNome(guild, /chat-general|chat-geral/);
+}
+function enfileirarExtras(session, guild, tracks, userId, nome, frente) {
+  const lista = (tracks || []).filter((t) => t && t.url &&
+    !musicaBloqueada(bloqueadasDados, userId, t.url));
+  if (!lista.length) return [];
+  lista.forEach((t) => { t.pedidoPor = userId; t.pedidoPorNome = nome; });
+  registrarPedido(userId, nome);
+  const estavaParado = !session.current && !session.queue.length;
+  if (frente && session.current) session.queue = [...lista, ...session.queue];
+  else session.queue.push(...lista);
+  saveQueueState(guild.id);
+  if (estavaParado) playNext(guild.id);
+  else enviarPainelMusica(session, session.current);
+  return lista;
+}
+function botoesVotacao(prefixo, rotulos) {
+  return [new ActionRowBuilder().addComponents(rotulos.slice(0, 5).map((r, i) =>
+    new ButtonBuilder().setCustomId(prefixo + ':' + i)
+      .setLabel(String(r).slice(0, 70)).setStyle(ButtonStyle.Primary)))];
+}
+const votacoesExtras = new Map(); // guild:tipo -> {opcoes, votos, msg, timer, aoFechar}
+async function abrirVotacaoExtras(session, guild, tipo, titulo, opcoes, segundos, aoFechar) {
+  const canal = canalTextoExtras(session, guild);
+  if (!canal) return null;
+  const chave = guild.id + ':' + tipo;
+  const antiga = votacoesExtras.get(chave);
+  if (antiga) { clearTimeout(antiga.timer); votacoesExtras.delete(chave); }
+  const estado = { opcoes, votos: {}, msg: null, timer: null, aoFechar };
+  const texto = () => {
+    const { contagem } = vencedorVotacao(opcoes, estado.votos);
+    return opcoes.map((o, i) => (i + 1) + '. **' + o + '** — ' + contagem[i] + ' voto(s)').join('\n') +
+      '\n-# Vota no botão. Fecha em ' + segundos + 's.';
+  };
+  const msg = await enviarComPrioridade(canal, {
+    embeds: [embedSimples(COR.musica, titulo, texto())],
+    components: botoesVotacao('mus_' + tipo, opcoes.map((o) => 'Votar: ' + o)),
+  }, 'normal').catch(() => null);
+  if (!msg) return null;
+  estado.msg = msg;
+  estado.texto = texto;
+  estado.timer = setTimeout(async () => {
+    votacoesExtras.delete(chave);
+    const { vencedor, contagem } = vencedorVotacao(opcoes, estado.votos);
+    await msg.edit({ embeds: [embedSimples(COR.musica, titulo + ' — resultado',
+      texto() + '\n\n🏆 Vencedora: **' + opcoes[vencedor] + '** (' + contagem[vencedor] + ' voto(s))')],
+      components: [] }).catch(() => {});
+    try { await aoFechar(vencedor, contagem); } catch (e) { console.error('[EXTRAS]', e.message); }
+  }, segundos * 1000);
+  if (estado.timer.unref) estado.timer.unref();
+  votacoesExtras.set(chave, estado);
+  return estado;
+}
+async function votarExtras(interaction, tipo, indice) {
+  const estado = votacoesExtras.get(interaction.guild.id + ':' + tipo);
+  if (!estado) return interaction.reply({ content: 'Essa votação já fechou.', ephemeral: true });
+  estado.votos[interaction.user.id] = indice;
+  await interaction.update({ embeds: [embedSimples(COR.musica,
+    (interaction.message.embeds[0] && interaction.message.embeds[0].data.title) || 'Votação',
+    estado.texto())],
+    components: botoesVotacao('mus_' + tipo, estado.opcoes.map((o) => 'Votar: ' + o)) }).catch(() => {});
+  return null;
+}
+// Karaoke: letra acompanhando no canal (sincronizada se o LRCLIB tiver).
+async function iniciarKaraoke(session, guild, avisar) {
+  if (!session.current) { avisar('🎤 Karaokê: não tem nada tocando agora.'); return; }
+  const canal = canalTextoExtras(session, guild);
+  if (!canal) return;
+  if (session.karaoke && session.karaoke.timer) clearInterval(session.karaoke.timer);
+  const atual = session.current;
+  let achada = null;
+  try { achada = await buscarLetra(atual.title); } catch (_) {}
+  if (!achada || (!achada.letra && !achada.sincronizada)) {
+    avisar('🎤 Karaokê: não achei a letra de **' + atual.title + '** no serviço gratuito.');
+    return;
+  }
+  const linhasSync = parseLetraSincronizada(achada.sincronizada);
+  const linhas = linhasSync.length ? linhasSync
+    : String(achada.letra).split(/\r?\n/).filter((l) => l.trim())
+        .map((texto, i) => ({ seg: i * 8, texto }));
+  const msg = await enviarComPrioridade(canal, {
+    embeds: [embedSimples(COR.musica, '🎤 Karaokê — ' + achada.titulo, 'Preparando a letra…')],
+  }, 'normal').catch(() => null);
+  if (!msg) return;
+  const estado = { msg, url: atual.url, timer: null };
+  session.karaoke = estado;
+  const desenhar = () => {
+    if (!session.current || session.current.url !== estado.url) {
+      clearInterval(estado.timer);
+      msg.edit({ embeds: [embedSimples(COR.musica, '🎤 Karaokê encerrado',
+        'A música acabou ou trocou. Fala "Golem, karaokê" na próxima!')], components: [] }).catch(() => {});
+      return;
+    }
+    const pos = posicaoAtualSegundos(session);
+    let idx = 0;
+    linhas.forEach((l, i) => { if (pos >= l.seg) idx = i; });
+    const janela = linhas.slice(Math.max(0, idx - 2), idx + 4)
+      .map((l, i) => (Math.max(0, idx - 2) + i === idx ? '🎤 **' + l.texto + '**' : l.texto)).join('\n');
+    msg.edit({ embeds: [embedSimples(COR.musica, '🎤 Karaokê — ' + achada.titulo,
+      janela + '\n-# ' + formatarTempo(pos) + (atual.duration ? ' / ' + formatarTempo(atual.duration) : ''))],
+      components: [] }).catch(() => {});
+  };
+  desenhar();
+  estado.timer = setInterval(desenhar, 4000);
+  if (estado.timer.unref) estado.timer.unref();
+  avisar('🎤 Karaokê ligado no canal! Canta junto.');
+}
+function textoResumoNoite(session) {
+  const r = resumoNoiteDados(session ? session.historico : [], rankingPedidosDados, Date.now());
+  if (!r.totalTocadas && !r.topPessoas.length) return '🌙 **Resumo da noite:** ainda não tocou nada hoje.';
+  const linhas = ['🌙 **Resumo da noite** — ' + r.totalTocadas + ' música(s) no histórico recente'];
+  if (r.topMusicas.length) linhas.push('🎵 Mais tocadas: ' +
+    r.topMusicas.map((m) => '**' + m.titulo.slice(0, 60) + '** (' + m.total + 'x)').join(', '));
+  if (r.topPessoas.length) linhas.push('🙋 Quem mais pediu: ' +
+    r.topPessoas.map((p, i) => (i + 1) + '. **' + (p.nome || p.userId) + '** (' + p.total + ')').join(', '));
+  return linhas.join('\n');
+}
+function textoPlacar(dados, titulo, vazio) {
+  const lista = placarOrdenado(dados);
+  if (!lista.length) return vazio;
+  return titulo + '\n' + lista.map((x, i) =>
+    (i + 1) + '. **' + (x.nome || x.userId) + '** — ' + x.total).join('\n');
+}
+// Placar de quem mais interage na live (mensagens durante a live).
+const interacaoCooldown = new Map();
+function registrarInteracaoLive(message) {
+  try {
+    if (!extraLigado('placarLive') || typeof liveAgora === 'undefined' || !liveAgora) return;
+    const agora = Date.now();
+    if (agora - (interacaoCooldown.get(message.author.id) || 0) < 10000) return;
+    interacaoCooldown.set(message.author.id, agora);
+    const atual = extrasDados.placarLive[message.author.id] || { nome: '', total: 0 };
+    atual.total++; atual.nome = message.author.username;
+    extrasDados.placarLive[message.author.id] = atual;
+    salvarExtras();
+  } catch (_) {}
+}
+// Adivinha: toca 5s de uma musica e a galera chuta no canal de musica.
+const adivinhaAtiva = new Map(); // guildId -> {titulo, url, timer, canalId}
+async function iniciarAdivinha(session, guild, userId, nome, chefe, donoMusica, avisar) {
+  if (adivinhaAtiva.has(guild.id)) { avisar('❓ Já tem um adivinha rolando! Chuta no canal.'); return; }
+  if (session.current && !donoMusica) {
+    avisar('❓ A música atual é de outra pessoa, **' + nome + '**. Espera ela acabar pra começar o adivinha.');
+    return;
+  }
+  const candidatos = [...(session.historico || []), ...session.queue]
+    .filter((t) => t && t.url && t.title && (!session.current || t.url !== session.current.url));
+  const daLista = itensListaPermanente(userId).map((i) => ({ title: i.titulo, url: i.tocarUrl || i.url }));
+  const pool = candidatos.length ? candidatos : daLista;
+  if (!pool.length) { avisar('❓ Preciso de músicas no histórico ou na sua lista pra montar o adivinha.'); return; }
+  const escolhida = pool[Math.floor(Math.random() * pool.length)];
+  const canal = canalTextoExtras(session, guild);
+  const retomada = session.current ? { ...session.current,
+    offset: posicaoAtualSegundos(session) } : null;
+  const faixaJogo = { title: '❓ Música misteriosa', url: escolhida.url,
+    duration: escolhida.duration || null, thumbnail: null,
+    pedidoPor: userId, pedidoPorNome: nome, adivinha: true };
+  session.queue = retomada ? [faixaJogo, retomada, ...session.queue] : [faixaJogo, ...session.queue];
+  saveQueueState(guild.id);
+  const estado = { titulo: escolhida.title, url: escolhida.url, canalId: canal && canal.id, timer: null };
+  adivinhaAtiva.set(guild.id, estado);
+  if (session.current) { session.trocaManual = true; session.player.stop(); }
+  else playNext(guild.id);
+  avisar('❓ **Adivinha a música!** Vou tocar 5 segundos — chuta o nome no canal de música. Valendo ponto no placar!');
+  const encerrar = (texto) => {
+    if (!adivinhaAtiva.has(guild.id)) return;
+    adivinhaAtiva.delete(guild.id);
+    clearTimeout(estado.timer);
+    if (session.current && session.current.adivinha) {
+      session.trocaManual = true; session.player.stop(); // volta pra retomada/fila
+    }
+    if (canal) enviarComPrioridade(canal, texto, 'normal').catch(() => {});
+  };
+  estado.encerrar = encerrar;
+  estado.timer = setTimeout(() => {
+    if (session.current && session.current.adivinha) {
+      session.trocaManual = true; session.player.stop();
+    }
+    setTimeout(() => encerrar('❓ Tempo esgotado! Era **' + estado.titulo + '**. ' +
+      textoPlacar(extrasDados.adivinhaPlacar, '🏆 Placar do adivinha:', '')), 60000);
+  }, 5000);
+  if (estado.timer.unref) estado.timer.unref();
+}
+function extrasMensagem(message) {
+  registrarInteracaoLive(message);
+  const estado = adivinhaAtiva.get(message.guild.id);
+  if (!estado || !extraLigado('adivinha')) return;
+  if (estado.canalId && message.channel.id !== estado.canalId) return;
+  if (!chuteAdivinha(message.content, estado.titulo)) return;
+  const atual = extrasDados.adivinhaPlacar[message.author.id] || { nome: '', total: 0 };
+  atual.total++; atual.nome = message.author.username;
+  extrasDados.adivinhaPlacar[message.author.id] = atual;
+  salvarExtras();
+  estado.encerrar('🎉 <@' + message.author.id + '> acertou! Era **' + estado.titulo +
+    '**. Ponto no placar (' + atual.total + ' no total).');
+}
+// Alarme musical + radio: vigia leve de 20s (so principal).
+let radioGeneroAtual = null;
+setInterval(async () => {
+  try {
+    if (!instanciaAtiva) return;
+    const agora = Date.now();
+    const vencidos = extrasDados.alarmes.filter((a) => Number(a.ts) <= agora);
+    if (vencidos.length) {
+      extrasDados.alarmes = extrasDados.alarmes.filter((a) => Number(a.ts) > agora);
+      salvarExtras();
+      for (const alarme of vencidos) {
+        const guild = client.guilds.cache.get(alarme.guildId);
+        const session = guild && sessions.get(guild.id);
+        if (!guild || !session) continue;
+        try {
+          const tracks = await resolveTracks(alarme.pedido || consultaClima('animar'));
+          enfileirarExtras(session, guild, tracks.slice(0, 1), alarme.userId, alarme.nome, true);
+          const canal = canalTextoExtras(session, guild);
+          if (canal) enviarComPrioridade(canal, '⏰ **Alarme musical de <@' + alarme.userId +
+            '>!** Tocando: **' + (tracks[0] && tracks[0].title) + '**', 'importante').catch(() => {});
+        } catch (e) { console.error('[ALARME]', e.message); }
+      }
+    }
+    if (extraLigado('radio')) {
+      const genero = generoDaRadio(extrasDados.radioGrade, new Date().getHours());
+      for (const [guildId, session] of sessions.entries()) {
+        if (!session.current && !session.queue.length && session.voiceChannelId) {
+          if (radioGeneroAtual === genero && session.radioTocando) continue;
+          const guild = client.guilds.cache.get(guildId);
+          if (!guild) continue;
+          session.radioTocando = true;
+          radioGeneroAtual = genero;
+          try {
+            const tracks = await resolveTracks(consultaGenero(genero));
+            enfileirarExtras(session, guild, tracks.slice(0, 10),
+              client.user.id, 'Rádio do servidor', false);
+            const canal = canalTextoExtras(session, guild);
+            if (canal) enviarTemporario(canal, '📻 **Rádio do servidor:** agora é hora de **' +
+              genero + '** pela programação.', TEMPO_AVISO.medio).catch(() => {});
+          } catch (_) { session.radioTocando = false; }
+        }
+        if (session.current && !session.current.pedidoPorNome) session.radioTocando = false;
+      }
+    }
+  } catch (_) {}
+}, 20000);
+// Executor dos extras por voz/menu. Retorna true se tratou.
+async function executarExtrasVoz(session, guild, userId, nome, chefe, donoMusica, cmd, avisar) {
+  const acao = cmd.acao;
+  const mapaExtra = { karaoke: 'karaoke', duelo: 'duelo', genero: 'genero',
+    alarme: 'alarme', resumoNoite: 'resumoNoite', aniversariante: 'aniversariante',
+    dedicar: 'dedicar', quemOuvindo: 'quemOuvindo', silencio: 'silencio',
+    contagemLive: 'contagemLive', raid: 'raid', adivinha: 'adivinha',
+    batalhaBandas: 'batalhaBandas', musicaDoDia: 'musicaDoDia',
+    enqueteVoz: 'enqueteVoz', sorteioVoz: 'sorteioVoz', avisaGalera: 'avisaGalera',
+    placarLive: 'placarLive', clipar: 'clipar', radio: 'radio',
+    refrao: 'refrao', versao: 'versao', descoberta: 'descoberta',
+    salvaSessao: 'salvaSessao', filaInteligente: 'filaInteligente',
+    crossfade: 'crossfade', musicaDoJogo: 'musicaDoJogo', modoShow: 'modoShow' };
+  if (!mapaExtra[acao]) return false;
+  if (!extraLigado(mapaExtra[acao]) && !(acao === 'radio' && chefe && cmd.ligado === true)) {
+    avisar('⚙️ **' + nome + '**, o extra **' + (EXTRAS_NOMES[mapaExtra[acao]] || acao) +
+      '** está DESLIGADO. Um chefe liga no Menu > Extras ligar/desligar.');
+    return true;
+  }
+  try {
+    if (acao === 'karaoke') { await iniciarKaraoke(session, guild, avisar); return true; }
+    if (acao === 'duelo') {
+      const candidatos = session.queue.slice(0, 2);
+      if (candidatos.length < 2) {
+        avisar('⚔️ Duelo de DJs precisa de pelo menos 2 músicas na fila, **' + nome + '**. Pede mais uma!');
+        return true;
+      }
+      await abrirVotacaoExtras(session, guild, 'duelo', '⚔️ Duelo de DJs — qual toca depois?',
+        candidatos.map((t) => t.title.slice(0, 80)), 60, async (vencedor) => {
+          const [a, b] = session.queue.splice(0, 2);
+          const ordem = vencedor === 0 ? [a, b] : [b, a];
+          session.queue = [...ordem, ...session.queue];
+          saveQueueState(guild.id);
+          enviarPainelMusica(session, session.current);
+        });
+      avisar('⚔️ Duelo de DJs aberto! Vota no canal em 60s.');
+      return true;
+    }
+    if (acao === 'batalhaBandas') {
+      if (!cmd.pedido || !cmd.alvo) {
+        avisar('🎸 Fala assim, **' + nome + '**: "Golem, batalha Linkin Park contra AC/DC".');
+        return true;
+      }
+      const bandas = [cmd.pedido, cmd.alvo];
+      await abrirVotacaoExtras(session, guild, 'batalha', '🎸 Batalha de bandas',
+        bandas.map((b) => b.slice(0, 80)), 60, async (vencedor) => {
+          const tracks = await resolveTracks(bandas[vencedor]);
+          enfileirarExtras(session, guild, tracks.slice(0, 3), userId, nome, false);
+        });
+      avisar('🎸 Batalha aberta: **' + bandas[0] + '** x **' + bandas[1] + '** — vota no canal!');
+      return true;
+    }
+    if (acao === 'enqueteVoz') {
+      const partes = String(cmd.texto || '').split(/\s+ou\s+|\s*\|\s*/).map((x) => x.trim()).filter(Boolean);
+      if (partes.length < 2) {
+        avisar('📊 Fala assim, **' + nome + '**: "Golem, enquete pizza ou hambúrguer".');
+        return true;
+      }
+      await abrirVotacaoExtras(session, guild, 'enquete', '📊 Enquete rápida de ' + nome,
+        partes.slice(0, 5), 120, async () => {});
+      avisar('📊 Enquete aberta no canal por 2 minutos!');
+      return true;
+    }
+    if (acao === 'genero') {
+      const tracks = await resolveTracks(consultaGenero(cmd.genero));
+      const entrou = enfileirarExtras(session, guild, tracks.slice(0, 10), userId, nome, false);
+      session.modoGenero = { genero: cmd.genero, ate: Date.now() + 30 * 60 * 1000 };
+      avisar('🎸 Modo **só ' + cmd.genero + '** por um tempo, **' + nome + '**: ' +
+        entrou.length + ' música(s) na fila. Começa com **' + (entrou[0] && entrou[0].title) + '**.');
+      return true;
+    }
+    if (acao === 'alarme') {
+      const ts = parseAlarmeVoz(cmd.texto || '', Date.now());
+      if (!ts) {
+        avisar('⏰ Fala a hora, **' + nome + '**: "Golem, alarme pras 7" ou "daqui a 20 minutos".');
+        return true;
+      }
+      extrasDados.alarmes.push({ ts, pedido: cmd.pedido || '', guildId: guild.id,
+        userId, nome });
+      salvarExtras();
+      avisar('⏰ Alarme musical marcado pra **' +
+        new Date(ts).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }) +
+        '**, **' + nome + '**' + (cmd.pedido ? ' com **' + cmd.pedido + '**' : '') + '.');
+      return true;
+    }
+    if (acao === 'resumoNoite') { avisar(textoResumoNoite(session)); return true; }
+    if (acao === 'placarLive') {
+      avisar(textoPlacar(extrasDados.placarLive, '🏆 **Placar de quem mais interage na live:**',
+        '🏆 Placar da live vazio ainda — ele conta as mensagens durante a live.'));
+      return true;
+    }
+    if (acao === 'aniversariante') {
+      const lista = aniversariantesDoDia(aniversariosDados, new Date());
+      if (!lista.length) {
+        avisar('🎂 Ninguém de aniversário hoje na minha lista, **' + nome +
+          '**. Quem quiser: `aniversario DD/MM` no chat.');
+        return true;
+      }
+      const pessoa = lista[0];
+      const pref = musicaPreferida(itensListaPermanente(pessoa.id));
+      let tracks = [];
+      if (pref) tracks = [{ title: pref.titulo, url: pref.tocarUrl || pref.url,
+        thumbnail: pref.thumbnail || null }];
+      else tracks = (await resolveTracks('parabens pra voce aniversario')).slice(0, 1);
+      enfileirarExtras(session, guild, tracks, userId, nome, true);
+      const canal = canalTextoExtras(session, guild);
+      if (canal) enviarComPrioridade(canal, '🎂 **Tocando a do aniversariante <@' + pessoa.id +
+        '>!** Parabéns! 🎉', 'normal').catch(() => {});
+      return true;
+    }
+    if (acao === 'dedicar') {
+      const tracks = await resolveTracks(cmd.pedido);
+      const entrou = enfileirarExtras(session, guild, tracks.slice(0, 1), userId, nome, false);
+      const alvoMembro = [...guild.members.cache.values()].find((m) =>
+        normalizarFala(m.displayName).includes(normalizarFala(cmd.alvo || '')) ||
+        normalizarFala(m.user.username).includes(normalizarFala(cmd.alvo || '')));
+      const canal = canalTextoExtras(session, guild);
+      if (canal && entrou.length) enviarComPrioridade(canal, '💌 **' + nome + '** dedicou **' +
+        entrou[0].title + '** para ' + (alvoMembro ? '<@' + alvoMembro.id + '>' : '**' + cmd.alvo + '**') +
+        '! Tá na fila.', 'normal').catch(() => {});
+      return true;
+    }
+    if (acao === 'quemOuvindo') {
+      const canalVoz = session.voiceChannelId ? guild.channels.cache.get(session.voiceChannelId) : null;
+      const pessoas = canalVoz ? [...canalVoz.members.values()].filter((m) => !m.user.bot) : [];
+      avisar(pessoas.length
+        ? '👂 Ouvindo agora (' + pessoas.length + '): ' + pessoas.map((m) => '**' + m.displayName + '**').join(', ')
+        : '👂 Não achei ninguém no canal de voz agora, **' + nome + '**.');
+      return true;
+    }
+    if (acao === 'silencio') {
+      if (!session.silencioAtivo) session.volumeAntesSilencio = session.volume;
+      session.silencioAtivo = true;
+      session.volume = 5; session.mutado = false;
+      aplicarVolume(session); salvarVolume(session);
+      enviarPainelMusica(session, session.current);
+      avisar('🤫 Silêncio: abaixei tudo pra 5%. Fala "Golem, volta" pra restaurar.');
+      return true;
+    }
+    if (acao === 'contagemLive') {
+      if (!chefe) { avisar('⏳ Contagem da live só um chefe começa, **' + nome + '**.'); return true; }
+      const minutos = Math.max(1, Math.min(60, Number(cmd.minutos) || 5));
+      const canal = canalTextoExtras(session, guild);
+      const anuncios = canalPorNome(guild, /anuncios/) || canal;
+      const fim = Date.now() + minutos * 60000;
+      const msg = anuncios ? await enviarComPrioridade(anuncios,
+        '⏳ **A live começa em ' + minutos + ' minuto(s)!** Preparando a música de abertura…',
+        'importante').catch(() => null) : null;
+      const tick = setInterval(async () => {
+        const resta = Math.ceil((fim - Date.now()) / 1000);
+        if (resta > 0) {
+          if (msg && (resta % 60 === 0 || resta <= 10)) {
+            msg.edit('⏳ **A live começa em ' + formatarTempo(resta) + '!**').catch(() => {});
+          }
+          return;
+        }
+        clearInterval(tick);
+        if (msg) msg.edit('🔴 **A LIVE COMEÇOU!** Bora!').catch(() => {});
+        try {
+          const tracks = await resolveTracks(cmd.pedido || consultaClima('animar'));
+          enfileirarExtras(session, guild, tracks.slice(0, 1), userId, nome, true);
+        } catch (_) {}
+      }, 1000);
+      if (tick.unref) tick.unref();
+      avisar('⏳ Contagem de ' + minutos + ' minuto(s) rolando, **' + nome + '**.');
+      return true;
+    }
+    if (acao === 'raid') {
+      if (!chefe) { avisar('🚨 Aviso de raid só um chefe manda, **' + nome + '**.'); return true; }
+      const anuncios = canalPorNome(guild, /anuncios/);
+      const canal = canalTextoExtras(session, guild);
+      const texto = '🚨 **RAID CHEGANDO!** Segurem os cintos, galera nova entrando — sejam bem-vindos! 🎉';
+      if (anuncios) enviarComPrioridade(anuncios, { content: '@everyone ' + texto }, 'importante').catch(() => {});
+      if (canal && canal !== anuncios) enviarComPrioridade(canal, texto, 'importante').catch(() => {});
+      try {
+        const tracks = await resolveTracks(consultaClima('festa'));
+        enfileirarExtras(session, guild, tracks.slice(0, 1), userId, nome, true);
+      } catch (_) {}
+      return true;
+    }
+    if (acao === 'sorteioVoz') {
+      if (!chefe) { avisar('🎁 Sorteio só um chefe começa, **' + nome + '**.'); return true; }
+      const canalVoz = session.voiceChannelId ? guild.channels.cache.get(session.voiceChannelId) : null;
+      const pessoas = canalVoz ? [...canalVoz.members.values()].filter((m) => !m.user.bot) : [];
+      if (!pessoas.length) { avisar('🎁 Ninguém no canal de voz pra sortear.'); return true; }
+      const vencedor = pessoas[Math.floor(Math.random() * pessoas.length)];
+      const canal = canalTextoExtras(session, guild);
+      if (canal) enviarComPrioridade(canal, '🎁 **Sorteio entre quem tá no voz:** <@' +
+        vencedor.id + '> ganhou! Parabéns! 🎉', 'importante').catch(() => {});
+      return true;
+    }
+    if (acao === 'avisaGalera') {
+      if (!chefe) { avisar('📣 Recado pra galera só um chefe manda, **' + nome + '**.'); return true; }
+      if (!cmd.texto) { avisar('📣 Fala o recado junto: "Golem, avisa a galera que a live começa já já".'); return true; }
+      const anuncios = canalPorNome(guild, /anuncios/);
+      const canal = canalTextoExtras(session, guild);
+      const texto = '📣 **Recado de ' + nome + ':** ' + cmd.texto;
+      if (anuncios) enviarComPrioridade(anuncios, { content: '@everyone ' + texto }, 'importante').catch(() => {});
+      if (canal && canal !== anuncios) enviarComPrioridade(canal, texto, 'normal').catch(() => {});
+      return true;
+    }
+    if (acao === 'clipar') {
+      const atual = session.current;
+      const momento = { ts: Date.now(), guildId: guild.id, userId, nome,
+        titulo: atual ? atual.title : null, url: atual ? atual.url : null,
+        posicaoSeg: atual ? posicaoAtualSegundos(session) : null,
+        aoVivo: typeof liveAgora !== 'undefined' ? !!liveAgora : false };
+      extrasDados.clips.push(momento);
+      salvarExtras();
+      try {
+        fs.appendFileSync(path.join(__dirname, 'clips-momentos.json'),
+          JSON.stringify(momento) + '\n');
+      } catch (_) {}
+      avisar('✂️ Momento clipado e guardado pros cortes, **' + nome + '**' +
+        (atual ? ': **' + atual.title + '** em ' + formatarTempo(momento.posicaoSeg) : '') +
+        '. Não postei nada — fica guardado pra edição.');
+      return true;
+    }
+    if (acao === 'adivinha') {
+      await iniciarAdivinha(session, guild, userId, nome, chefe, donoMusica, avisar);
+      return true;
+    }
+    if (acao === 'musicaDoDia') {
+      const hoje = new Date().toISOString().slice(0, 10);
+      let item = extrasDados.musicaDoDia && extrasDados.musicaDoDia.data === hoje
+        ? extrasDados.musicaDoDia : null;
+      if (!item) {
+        const todas = [];
+        const usuarios = (listaPermanenteDados && listaPermanenteDados.usuarios) || {};
+        for (const dadosUsuario of Object.values(usuarios)) {
+          for (const i of ((dadosUsuario && dadosUsuario.itens) || [])) todas.push(i);
+        }
+        const escolhida = escolherMusicaDoDia(todas, hoje);
+        if (escolhida) {
+          item = { data: hoje, titulo: escolhida.titulo, url: escolhida.tocarUrl || escolhida.url,
+            thumbnail: escolhida.thumbnail || null };
+        } else {
+          const tracks = await resolveTracks(consultaClima('animar'));
+          if (tracks[0]) item = { data: hoje, titulo: tracks[0].title, url: tracks[0].url,
+            thumbnail: tracks[0].thumbnail || null };
+        }
+        extrasDados.musicaDoDia = item;
+        salvarExtras();
+      }
+      if (!item) { avisar('📅 Não consegui escolher a música do dia agora.'); return true; }
+      enfileirarExtras(session, guild, [{ title: item.titulo, url: item.url,
+        thumbnail: item.thumbnail }], userId, nome, false);
+      avisar('📅 **Música do dia:** **' + item.titulo + '** — a mesma pra todo o servidor hoje. Na fila!');
+      return true;
+    }
+    if (acao === 'refrao') {
+      if (!session.current) { avisar('🎯 Não tem nada tocando pra ir pro refrão, **' + nome + '**.'); return true; }
+      if (!donoMusica) { avisar('🎯 Essa música é de outra pessoa, **' + nome + '**. Só quem pediu mexe.'); return true; }
+      const alvo = posicaoRefrao(session.current.duration);
+      const pos = buscarNaMusica(session, guild.id, alvo - posicaoAtualSegundos(session));
+      avisar('🎯 Indo pra parte boa (refrão estimado em ' + formatarTempo(pos) + '), **' + nome + '**.');
+      return true;
+    }
+    if (acao === 'versao') {
+      if (!session.current) { avisar('🎸 Não tem nada tocando pra trocar a versão, **' + nome + '**.'); return true; }
+      const tipo = cmd.texto === 'acustica' ? 'acustica unplugged'
+        : (cmd.texto === 'remix' ? 'remix' : 'ao vivo live');
+      const tracks = await resolveTracks(limparTituloBusca(session.current.title) + ' ' + tipo);
+      const diferente = tracks.find((t) => t.url !== session.current.url) || tracks[0];
+      if (!diferente) { avisar('🎸 Não achei versão ' + cmd.texto + ' dessa, **' + nome + '**.'); return true; }
+      enfileirarExtras(session, guild, [diferente], userId, nome, true);
+      if (donoMusica) { session.trocaManual = true; session.player.stop(); }
+      avisar('🎸 Versão **' + cmd.texto + '** ' + (donoMusica ? 'tocando agora' : 'na frente da fila') +
+        ', **' + nome + '**: **' + diferente.title + '**');
+      return true;
+    }
+    if (acao === 'descoberta') {
+      const tracks = await resolveTracks(consultaDescoberta(cmd.texto, cmd.alvo));
+      let candidatas = tracks;
+      if (cmd.texto === 'nova') {
+        const conhecidas = new Set([
+          ...(session.historico || []).map((h) => h.url),
+          ...itensListaPermanente(userId).map((i) => i.tocarUrl || i.url),
+          session.current && session.current.url,
+        ].filter(Boolean));
+        candidatas = tracks.filter((t) => !conhecidas.has(t.url));
+        if (!candidatas.length) candidatas = tracks;
+      }
+      const entrou = enfileirarExtras(session, guild, candidatas.slice(0, 5), userId, nome, false);
+      const rotulos = { nova: 'algo que você nunca ouviu aqui', lancamentos: 'só lançamentos',
+        decada: 'clássicos dos anos ' + (cmd.alvo || '2000'), classicos: 'só clássicos' };
+      avisar('🔭 Descoberta (' + (rotulos[cmd.texto] || cmd.texto) + ') pra **' + nome + '**: **' +
+        (entrou[0] && entrou[0].title) + '**' + (entrou.length > 1 ? ' e mais ' + (entrou.length - 1) + ' na fila.' : ''));
+      return true;
+    }
+    if (acao === 'salvaSessao') {
+      const faixas = [...(session.historico || [])].reverse();
+      if (session.current) faixas.push(session.current);
+      for (const t of session.queue) faixas.push(t);
+      if (!faixas.length) { avisar('💾 Nada tocou nessa sessão ainda, **' + nome + '**.'); return true; }
+      let dados = listaPermanenteDados, salvas = 0;
+      const vistos = new Set();
+      for (const t of faixas) {
+        if (!t || !t.title || vistos.has(t.url)) continue;
+        vistos.add(t.url);
+        const r = adicionarItemLista(dados, userId, {
+          url: /^https?:\/\//.test(t.url || '') ? t.url : 'busca:' + limparTituloBusca(t.title),
+          tocarUrl: t.url, titulo: t.title, thumbnail: t.thumbnail || null,
+          tipo: 'musica', fonte: 'sessao ' + new Date().toLocaleDateString('pt-BR'),
+          guardadoPorNome: nome,
+        }, Date.now());
+        if (r.ok) { dados = r.dados; salvas++; }
+      }
+      listaPermanenteDados = dados;
+      persistirListaPermanente();
+      avisar('💾 Sessão salva na sua lista permanente, **' + nome + '**: **' + salvas +
+        ' música(s)** de tudo que tocou/tá na fila. Abre no 📌 Minha lista.');
+      return true;
+    }
+    if (acao === 'filaInteligente' || acao === 'crossfade') {
+      if (!chefe) { avisar('⚙️ Isso só um chefe liga/desliga, **' + nome + '**.'); return true; }
+      extrasDados.config[acao] = cmd.ligado !== false;
+      salvarExtras();
+      if (acao === 'filaInteligente' && extrasDados.config.filaInteligente && session.queue.length > 2) {
+        session.queue = filaInteligenteOrdenar(session.queue);
+        saveQueueState(guild.id);
+        enviarPainelMusica(session, session.current);
+      }
+      avisar((acao === 'filaInteligente' ? '🧠 Fila inteligente (revezamento)' : '🎚️ Transição de DJ (crossfade)') +
+        ' **' + (extrasDados.config[acao] ? 'LIGADA' : 'DESLIGADA') + '**, **' + nome + '**.');
+      return true;
+    }
+    if (acao === 'musicaDoJogo') {
+      const dono = guild.members.cache.get(guild.ownerId);
+      const atividades = ((dono && dono.presence && dono.presence.activities) || [])
+        .map((a) => ({ type: a.type, name: a.name, details: a.details, state: a.state }));
+      const jogo = extrairAtividade(atividades).jogo;
+      if (!jogo) {
+        avisar('🎮 Não vi o dono jogando nada agora no Discord, **' + nome +
+          '**. Quando ele estiver num jogo, fala de novo que eu toco a trilha.');
+        return true;
+      }
+      const tracks = await resolveTracks(jogo + ' trilha sonora tema principal soundtrack');
+      const entrou = enfileirarExtras(session, guild, tracks.slice(0, 3), userId, nome, false);
+      avisar('🎮 Trilha de **' + jogo + '** (jogo do dono agora) pra **' + nome + '**: **' +
+        (entrou[0] && entrou[0].title) + '**');
+      return true;
+    }
+    if (acao === 'modoShow') {
+      if (!chefe) { avisar('🎙️ Modo show só um chefe liga/desliga, **' + nome + '**.'); return true; }
+      session.modoShow = cmd.ligado !== false;
+      session.modoShowVotacaoUrl = null;
+      enviarPainelMusica(session, session.current);
+      const canal = canalTextoExtras(session, guild);
+      if (canal) enviarComPrioridade(canal, session.modoShow
+        ? '🎙️ **MODO SHOW LIGADO!** Painel novo, cada música anunciada como locutor e a próxima é a galera que vota!'
+        : '🎙️ Modo show desligado. Voltamos à programação normal.', 'normal').catch(() => {});
+      return true;
+    }
+    if (acao === 'radio') {
+      if (!chefe) { avisar('📻 Rádio do servidor só um chefe liga/desliga, **' + nome + '**.'); return true; }
+      if (typeof cmd.ligado === 'boolean') {
+        extrasDados.config.radio = cmd.ligado;
+        salvarExtras();
+      }
+      const grade = extrasDados.radioGrade.map((g) =>
+        String(g.hora).padStart(2, '0') + 'h ' + g.genero).join(' • ');
+      avisar('📻 **Rádio do servidor ' + (extraLigado('radio') ? 'LIGADA' : 'DESLIGADA') +
+        '** — programação: ' + grade + '. Agora (' + new Date().getHours() + 'h) é **' +
+        generoDaRadio(extrasDados.radioGrade, new Date().getHours()) +
+        '**. Quando a fila esvaziar, ela toca sozinha nesse clima.');
+      return true;
+    }
+  } catch (e) {
+    console.error('[EXTRAS]', acao, e && e.message);
+    avisar('⚙️ Não consegui fazer isso agora, **' + nome + '**: ' + (e && e.message));
+    return true;
+  }
+  return false;
+}
+function payloadExtrasToggles() {
+  const opcoes = Object.keys(EXTRAS_PADRAO).slice(0, 25).map((k) => ({
+    label: (EXTRAS_NOMES[k] || k).slice(0, 100), value: k,
+    description: extraLigado(k) ? 'LIGADO — clica pra desligar' : 'DESLIGADO — clica pra ligar',
+  }));
+  return { content: '⚙️ **Extras ligar/desligar** (só chefes mexem; só você vê):',
+    components: [new ActionRowBuilder().addComponents(
+      new StringSelectMenuBuilder().setCustomId('mus_extras')
+        .setPlaceholder('Escolhe um extra pra ligar/desligar').addOptions(opcoes))] };
+}
+
+
 async function executarComandoVoz(session, guild, userId, cmd) {
   const membro = guild.members.cache.get(userId);
   const nome = membro ? membro.user.username : 'alguem';
@@ -6535,10 +8190,22 @@ async function executarComandoVoz(session, guild, userId, cmd) {
   };
   if (cmd.acao === 'tocar') {
     try {
-      const tracks = await resolveTracks(cmd.pedido);
+      const tracks = (await resolveTracks(cmd.pedido))
+        .filter((t) => !musicaBloqueada(bloqueadasDados, userId, t.url));
+      if (!tracks.length) {
+        avisar('🚫 **' + nome + '**, essa ta na sua lista de bloqueadas ("essa nao"). Nao vou tocar pra voce.');
+        return;
+      }
       tracks.forEach((t) => { t.pedidoPor = userId; t.pedidoPorNome = nome; });
       registrarPedido(userId, nome);
       const estavaParado = !session.current && !session.queue.length;
+      if (cmd.depois && session.current) {
+        session.queue = [...tracks, ...session.queue]; // agenda: depois da atual
+        saveQueueState(guild.id);
+        enviarPainelMusica(session, session.current);
+        avisar('⏭️ Agendada pra depois da atual, **' + nome + '**: **' + tracks[0].title + '**');
+        return;
+      }
       session.queue.push(...tracks);
       saveQueueState(guild.id);
       avisar('🎙️ **' + nome + '** pediu por voz: **' + tracks[0].title + '**');
@@ -6547,7 +8214,427 @@ async function executarComandoVoz(session, guild, userId, cmd) {
     } catch (e) { avisar('🎙️ Ouvi o pedido de **' + nome + '**, mas nao achei: ' + cmd.pedido); }
     return;
   }
+  if (cmd.acao === 'clima') {
+    try {
+      const tracks = (await resolveTracks(consultaClima(cmd.clima)))
+        .filter((t) => !musicaBloqueada(bloqueadasDados, userId, t.url));
+      if (!tracks.length) throw new Error('nada');
+      tracks.forEach((t) => { t.pedidoPor = userId; t.pedidoPorNome = nome; });
+      registrarPedido(userId, nome);
+      const estavaParado = !session.current && !session.queue.length;
+      session.queue.push(...tracks);
+      saveQueueState(guild.id);
+      avisar('🎙️ Clima **' + cmd.clima + '** pra **' + nome + '**: **' + tracks[0].title + '**' +
+        (tracks.length > 1 ? ' e mais ' + (tracks.length - 1) + ' na fila.' : ''));
+      if (estavaParado) playNext(guild.id);
+      else enviarPainelMusica(session, session.current);
+    } catch (e) { avisar('🎙️ Nao achei musica pra esse clima agora, **' + nome + '**.'); }
+    return;
+  }
+  if (cmd.acao === 'surpresa') {
+    const recentes = [session.current && session.current.url,
+      ...(session.historico || []).slice(0, 10).map((h) => h.url)].filter(Boolean);
+    const bloqueadasUrls = ((bloqueadasDados.usuarios[String(userId)] || {}).itens || [])
+      .map((i) => i.url);
+    const escolhida = escolherSurpresa(itensListaPermanente(userId), recentes, bloqueadasUrls);
+    if (escolhida) {
+      await tocarItensListaVoz(session, guild, userId, nome, chefe, [escolhida], false,
+        'Surpresa do seu gosto: **' + escolhida.titulo + '**');
+      return;
+    }
+    // Sem lista/sem novidade: parecida com a ultima que a pessoa pediu.
+    const ultima = (session.historico || []).find((h) => h.pedidoPor === userId) || session.current;
+    if (!ultima) {
+      avisar('🎁 **' + nome + '**, guarda umas musicas na sua lista primeiro ("Golem, guarda essa") que eu aprendo seu gosto pra surpresa.');
+      return;
+    }
+    try {
+      const faixa = await buscarParecida(ultima);
+      if (!faixa || musicaBloqueada(bloqueadasDados, userId, faixa.url)) throw new Error('nada');
+      faixa.pedidoPor = userId; faixa.pedidoPorNome = nome;
+      registrarPedido(userId, nome);
+      const estavaParado = !session.current && !session.queue.length;
+      session.queue.push(faixa);
+      saveQueueState(guild.id);
+      avisar('🎁 Surpresa pra **' + nome + '**: **' + faixa.title + '**');
+      if (estavaParado) playNext(guild.id);
+      else enviarPainelMusica(session, session.current);
+    } catch (e) { avisar('🎁 Nao consegui montar a surpresa agora, **' + nome + '**.'); }
+    return;
+  }
+  if (cmd.acao === 'deNovo') {
+    const ultima = (session.historico || []).find((h) => h.pedidoPor === userId) ||
+      (session.current && session.current.pedidoPor === userId ? session.current : null);
+    if (!ultima) {
+      avisar('🔂 **' + nome + '**, voce ainda nao pediu nenhuma musica nessa sessao pra repetir.');
+      return;
+    }
+    if (musicaBloqueada(bloqueadasDados, userId, ultima.url)) {
+      avisar('🚫 **' + nome + '**, sua ultima ta bloqueada por voce mesmo ("essa nao").');
+      return;
+    }
+    const faixa = { title: ultima.title, url: ultima.url, duration: ultima.duration || null,
+      thumbnail: ultima.thumbnail || null, pedidoPor: userId, pedidoPorNome: nome };
+    registrarPedido(userId, nome);
+    const estavaParado = !session.current && !session.queue.length;
+    session.queue.push(faixa);
+    saveQueueState(guild.id);
+    avisar('🔂 De novo pra **' + nome + '**: **' + faixa.title + '**');
+    if (estavaParado) playNext(guild.id);
+    else enviarPainelMusica(session, session.current);
+    return;
+  }
+  if (cmd.acao === 'essaNao') {
+    if (!session.current) { avisar('🚫 Nao tem nada tocando pra bloquear, **' + nome + '**.'); return; }
+    const atual = session.current;
+    const r = bloquearMusica(bloqueadasDados, userId,
+      { url: atual.url, titulo: atual.title }, Date.now());
+    if (r.ok) { bloqueadasDados = r.dados; persistirBloqueadas(); }
+    if (donoMusica) {
+      session.trocaManual = true;
+      session.player.stop();
+      avisar('🚫 **' + nome + '**, bloqueei **' + atual.title + '** pra voce e pulei. Nunca mais toco essa pra voce.');
+    } else {
+      avisar('🚫 **' + nome + '**, bloqueei **' + atual.title + '** pra voce: nao entra mais nos seus pedidos, lista nem surpresa. Nao pulei porque foi pedido de **' +
+        (atual.pedidoPorNome || 'outra pessoa') + '**.');
+    }
+    return;
+  }
+  if (cmd.acao === 'ajudaVoz') {
+    const textoAjuda = [
+      '🎙️ **Tudo que eu entendo por voz** (fala "Golem, ..." de qualquer jeito):',
+      '▶️ Tocar: "toca/coloca/bota/poe/solta/quero ouvir <musica ou banda>" — ou so o nome',
+      '⏭️ "proxima/pula/skip/troca/outra" • ⏸️ "pausa/segura/espera" • ▶️ "continua/volta"',
+      '⏹️ "para tudo/desliga a musica" • ⏮️ "anterior/volta pra anterior"',
+      '🔊 "volume 150" / "aumenta o volume" / "mais baixo" / "muta" / "desmuta"',
+      '📌 "guarda essa/favorita essa" • "toca minha lista/playlist" • "o que tem na minha lista"',
+      '⭐ "da preferencia pra essa lista" • "toca minha musica preferida" • "minhas preferidas"',
+      '🎤 "que musica e essa? / voce reconhece essa musica?" e canta um trecho',
+      '🎵 "o que ta tocando?" (respondo no seu privado, com foto e botoes)',
+      '✨ "toca algo parecida" • 🔀 "embaralha" • 🔁 "repete essa/a fila"',
+      '🤖 "liga/desliga o automatico" • 🎤 "letra dessa musica" • 🕘 "historico"',
+      '🏆 "ranking/quem mais pediu" • 📜 "mostra a fila" • 💾 "salva a fila"',
+      '⏩ "avanca 30 segundos" / "volta 10 segundos" • 🗳️ "vota pra pular"',
+      '🌈 "toca algo pra animar/relaxar/focar/treinar/dormir/festa..."',
+      '🎁 "surpresa/me surpreende/escolhe voce" • 🔂 "de novo" (a ultima que voce pediu)',
+      '🚫 "essa nao/nao gostei/nunca mais" (pula e nunca mais toca essa pra voce)',
+      '🎤 "karaoke" • ⚔️ "duelo de DJs" • 🎸 "toca so rock" (modo genero)',
+      '⏰ "alarme pras 7" • 🌙 "resumo da noite" • 🎂 "toca a do aniversariante"',
+      '💌 "dedica <musica> pra <nome>" • 👂 "quem ta ouvindo?" • 🤫 "silencio" / "volta"',
+      '📊 "enquete pizza ou hamburguer" • 🎁 "sorteia a galera do voz" (chefes)',
+      '📣 "avisa a galera <recado>" (chefes) • 🚨 "raid chegando" (chefes)',
+      '⏳ "contagem de 5 minutos" (chefes) • ❓ "adivinha a musica" (jogo c/ placar)',
+      '🎸 "batalha Linkin Park contra AC/DC" • 📅 "musica do dia" • ✂️ "clipa esse momento"',
+      '🏆 "placar da live" • 📻 "liga a radio" (programacao por horario, chefes)',
+      '🎯 "toca no refrao" • 🎸 "toca essa ao vivo/acustica" • 🔭 "algo que eu nunca ouvi"',
+      '🔭 "so lancamentos" / "so classicos dos anos 2000" • 💾 "salva essa sessao"',
+      '🧠 "liga a fila inteligente" (revezamento, chefes) • 🎚️ "liga o crossfade" (chefes)',
+      '🎮 "toca a musica do jogo" (trilha do jogo do dono) • 🎙️ "modo show" (chefes)',
+      '⏭️ "toca <musica> daqui a pouco/depois dessa" (agenda pra depois da atual)',
+      '❓ "ajuda" mostra esta lista de novo. Frase diferente? Eu tento entender do mesmo jeito.',
+    ].join('\n');
+    try {
+      const usuario = await client.users.fetch(userId);
+      await usuario.send(textoAjuda.slice(0, 1950));
+      avisar('🎙️ **' + nome + '**, mandei tudo que entendo por voz no seu privado.');
+    } catch (_) { avisar(textoAjuda.slice(0, 1500)); }
+    return;
+  }
+  if (cmd.acao === 'queMusica') {
+    esperandoTrecho.set(guild.id + ':' + userId, Date.now());
+    avisar('🎙️ **' + nome + '**, canta um trecho da musica agora que eu procuro pela letra. ' +
+      '(So melodia ou muito desafinado e mais dificil, mas eu tento.)');
+    return;
+  }
+  if (cmd.acao === 'guardarEssa') {
+    if (!session.current) { avisar('🎙️ Nao tem nada tocando pra guardar, **' + nome + '**.'); return; }
+    const atual = session.current;
+    const r = adicionarItemLista(listaPermanenteDados, userId, {
+      url: atual.url, tocarUrl: atual.url, titulo: atual.title,
+      thumbnail: atual.thumbnail || thumbYouTube(atual.url), tipo: 'musica',
+      guardadoPorNome: nome,
+    }, Date.now());
+    if (r.ok) { listaPermanenteDados = r.dados; persistirListaPermanente(); }
+    avisar(r.ok
+      ? '📌 **' + nome + '**, ' + (r.jaExistia ? 'ja tava na sua lista: **' : 'guardada na sua lista: **') + r.item.titulo + '**'
+      : '🎙️ Nao consegui guardar essa agora, **' + nome + '**. Sua lista pode estar cheia.');
+    return;
+  }
+  if (cmd.acao === 'verMinhaLista') {
+    const itens = itensListaPermanente(userId);
+    try {
+      const usuario = await client.users.fetch(userId);
+      const linhas = itens.slice(0, 25).map((i, n) => (n + 1) + '. ' + i.titulo);
+      await usuario.send(itens.length
+        ? '📌 **Sua lista permanente (' + itens.length + '):**\n' + linhas.join('\n') +
+          (itens.length > 25 ? '\n... e mais ' + (itens.length - 25) + ' no botao 📌 Minha lista.' : '')
+        : '📌 Sua lista permanente ta vazia. Fala "Golem, guarda essa" com uma musica tocando.');
+      avisar('📌 **' + nome + '**, mandei sua lista no seu privado.');
+    } catch (_) {
+      avisar('🎙️ **' + nome + '**, nao consegui te mandar no privado (DM fechada?). Abre no botao 📌 Minha lista.');
+    }
+    return;
+  }
+  if (cmd.acao === 'tocarMinhaLista') {
+    const itens = itensListaPermanente(userId);
+    if (!itens.length) { avisar('🎙️ Sua lista ta vazia, **' + nome + '**. Fala "Golem, guarda essa" pra guardar a que esta tocando.'); return; }
+    const tracks = [];
+    for (const item of itens) {
+      const reg = registrarTocadaLista(listaPermanenteDados, userId, item.id, Date.now());
+      if (reg.ok) listaPermanenteDados = reg.dados;
+      if (item.tipo === 'playlist') {
+        try { tracks.push(...await resolveTracks(item.url)); } catch (_) {}
+      } else {
+        tracks.push({ title: item.titulo, url: item.tocarUrl || item.url, thumbnail: item.thumbnail });
+      }
+      if (tracks.length >= MAX_PLAYLIST) break;
+    }
+    persistirListaPermanente();
+    if (!tracks.length) { avisar('🎙️ Nao consegui ler sua lista agora, **' + nome + '**.'); return; }
+    tracks.forEach((t) => { t.pedidoPor = userId; t.pedidoPorNome = nome; });
+    registrarPedido(userId, nome);
+    const estavaParado = !session.current && !session.queue.length;
+    session.queue.push(...tracks);
+    saveQueueState(guild.id);
+    avisar('🎙️ Tocando a lista de **' + nome + '** (' + tracks.length + ' musica(s)).');
+    if (estavaParado) playNext(guild.id);
+    else enviarPainelMusica(session, session.current);
+    return;
+  }
+  if (cmd.acao === 'parecida') {
+    if (!session.current) { avisar('🎙️ Nao tem nada tocando pra achar parecida, **' + nome + '**.'); return; }
+    try {
+      const faixa = await buscarParecida(session.current);
+      if (!faixa) { avisar('✨ Nao achei uma parecida boa agora.'); return; }
+      faixa.pedidoPor = userId; faixa.pedidoPorNome = nome;
+      registrarPedido(userId, nome);
+      session.queue.push(faixa);
+      saveQueueState(guild.id);
+      enviarPainelMusica(session, session.current);
+      avisar('✨ Parecida na fila, pedido por voz de **' + nome + '**: **' + faixa.title + '**');
+    } catch (e) { avisar('✨ Nao consegui achar parecida agora.'); }
+    return;
+  }
+  if (cmd.acao === 'volume') {
+    session.volume = limitarVolume(cmd.valor);
+    session.mutado = false;
+    aplicarVolume(session);
+    salvarVolume(session);
+    enviarPainelMusica(session, session.current);
+    avisar('🔊 Volume **' + session.volume + '%**, pedido por voz de **' + nome + '**.');
+    return;
+  }
+  if (cmd.acao === 'oQueTocando') {
+    if (!session.current) { avisar('🎙️ Nao tem nada tocando agora, **' + nome + '**.'); return; }
+    const atual = session.current;
+    const foto = atual.thumbnail || thumbYouTube(atual.url);
+    const pos = posicaoAtualSegundos(session);
+    const tempo = formatarTempo(pos) + '/' + (atual.duration ? formatarTempo(atual.duration) : '--:--');
+    // Texto no content = aparece na previa da notificacao no cantinho do PC.
+    const textoNotificacao = '🎵 Tocando agora: ' + atual.title +
+      ' • ' + tempo + ' • Volume ' + limitarVolume(session.volume) + '%';
+    const token = Date.now().toString(36) + Math.floor(Math.random() * 1e6).toString(36);
+    dmTocando.set(token, { guildId: guild.id, url: atual.url, title: atual.title,
+      thumbnail: foto, ts: Date.now() });
+    const embed = new EmbedBuilder().setColor(0xdc2626)
+      .setTitle('🎵 Tocando agora')
+      .setDescription('**' + atual.title + '**\n⏱️ ' + tempo +
+        ' • 🔊 Volume ' + limitarVolume(session.volume) + '%' +
+        (atual.pedidoPorNome ? '\nPedido por **' + atual.pedidoPorNome + '**' : ''));
+    if (foto) embed.setImage(foto);
+    const botoes = new ActionRowBuilder().addComponents(
+      new ButtonBuilder().setCustomId('mus_dm_tocar:' + token)
+        .setLabel('Tocar de novo').setEmoji('▶️').setStyle(ButtonStyle.Success),
+      new ButtonBuilder().setCustomId('mus_dm_guardar:' + token)
+        .setLabel('Guardar na minha lista').setEmoji('📌').setStyle(ButtonStyle.Primary));
+    try {
+      const usuario = await client.users.fetch(userId);
+      await usuario.send({ content: textoNotificacao, embeds: [embed], components: [botoes] });
+    } catch (_) {
+      avisar('🎵 Tocando agora: **' + atual.title + '** • ' + tempo +
+        ' • Volume ' + limitarVolume(session.volume) + '% (nao consegui mandar no seu privado, **' + nome + '** — DM fechada?)');
+    }
+    return;
+  }
+  if (cmd.acao === 'preferenciaLista') {
+    await tocarItensListaVoz(session, guild, userId, nome, chefe,
+      itensListaPermanente(userId), true, 'Sua lista');
+    return;
+  }
+  if (cmd.acao === 'tocarMinhaListaVoz') { /* reservado */ return; }
+  if (cmd.acao === 'tocarPreferida') {
+    const pref = musicaPreferida(itensListaPermanente(userId));
+    if (!pref) { avisar('⭐ Sua lista ta vazia, **' + nome + '**. Guarda uma musica primeiro: "Golem, guarda essa".'); return; }
+    await tocarItensListaVoz(session, guild, userId, nome, chefe, [pref], true,
+      'Sua preferida **' + pref.titulo + '**');
+    return;
+  }
+  if (cmd.acao === 'tocarPreferidas') {
+    await tocarItensListaVoz(session, guild, userId, nome, chefe,
+      ordenarPreferidas(itensListaPermanente(userId)), true, 'Suas preferidas');
+    return;
+  }
+  if (cmd.acao === 'verPreferidas') {
+    const itens = ordenarPreferidas(itensListaPermanente(userId));
+    try {
+      const usuario = await client.users.fetch(userId);
+      await usuario.send(itens.length
+        ? '⭐ **Suas músicas preferidas (' + itens.length + '):**\n' +
+          itens.slice(0, 25).map((i, n) => (n + 1) + '. ' + i.titulo +
+            ' — tocada ' + (Number(i.vezesTocada) || 0) + 'x, guardada ' +
+            (Number(i.vezesGuardada) || 0) + 'x').join('\n')
+        : '⭐ Sua lista ta vazia. Fala "Golem, guarda essa" com uma musica tocando.');
+      avisar('⭐ **' + nome + '**, mandei suas preferidas no seu privado.');
+    } catch (_) {
+      avisar('🎙️ **' + nome + '**, nao consegui te mandar no privado (DM fechada?). Abre no Menu > ⭐ Músicas preferidas.');
+    }
+    return;
+  }
+  if (cmd.acao === 'preferenciaMusica') {
+    try {
+      const tracks = await resolveTracks(cmd.pedido);
+      tracks.forEach((t) => { t.pedidoPor = userId; t.pedidoPorNome = nome; });
+      registrarPedido(userId, nome);
+      if (session.current && !donoMusica) {
+        session.queue = [...tracks, ...session.queue];
+        saveQueueState(guild.id);
+        enviarPainelMusica(session, session.current);
+        avisar('⭐ Preferencia dada, **' + nome + '**: **' + tracks[0].title + '** na frente da fila.');
+      } else if (session.current) {
+        session.queue = [...tracks, session.current, ...session.queue];
+        saveQueueState(guild.id);
+        session.trocaManual = true;
+        session.player.stop();
+        avisar('⭐ Preferencia dada, **' + nome + '**: tocando **' + tracks[0].title + '** agora.');
+      } else {
+        session.queue.push(...tracks);
+        saveQueueState(guild.id);
+        avisar('⭐ Tocando com preferencia, **' + nome + '**: **' + tracks[0].title + '**');
+        playNext(guild.id);
+      }
+    } catch (e) { avisar('🎙️ Ouvi o pedido de **' + nome + '**, mas nao achei: ' + cmd.pedido); }
+    return;
+  }
+  if (cmd.acao === 'volumePasso' || cmd.acao === 'mutar') {
+    if (cmd.acao === 'mutar') {
+      if (cmd.mutado && !session.mutado) session.volumeAntesMute = session.volume > 0 ? session.volume : VOLUME_PADRAO;
+      session.mutado = !!cmd.mutado;
+      if (!session.mutado && !session.volume) session.volume = limitarVolume(session.volumeAntesMute || VOLUME_PADRAO);
+    } else {
+      session.mutado = false;
+      session.volume = limitarVolume(session.volume + cmd.direcao * passoVolume(session.volume, cmd.direcao));
+    }
+    aplicarVolume(session);
+    salvarVolume(session);
+    enviarPainelMusica(session, session.current);
+    avisar(session.mutado
+      ? '🔇 Mutado, pedido por voz de **' + nome + '**.'
+      : '🔊 Volume **' + session.volume + '%**, pedido por voz de **' + nome + '**.');
+    return;
+  }
+  if (cmd.acao === 'letra' || cmd.acao === 'historico' || cmd.acao === 'ranking' || cmd.acao === 'fila') {
+    let textoDm = '';
+    if (cmd.acao === 'letra') {
+      if (!session.current) { avisar('🎤 Nao tem nada tocando pra ver a letra, **' + nome + '**.'); return; }
+      const achada = await buscarLetra(session.current.title).catch(() => null);
+      textoDm = achada
+        ? ('🎤 **' + achada.titulo + '**\n\n' + achada.letra).slice(0, 1950)
+        : '🎤 Nao achei a letra de **' + session.current.title + '** no servico gratuito.';
+    } else if (cmd.acao === 'historico') {
+      const hist = session.historico || [];
+      textoDm = hist.length
+        ? '🕘 **Últimas tocadas:**\n' + hist.slice(0, 15).map((h, i) =>
+            (i + 1) + '. ' + h.title + (h.pedidoPorNome ? ' — ' + h.pedidoPorNome : '')).join('\n')
+        : '🕘 Histórico vazio ainda.';
+    } else if (cmd.acao === 'ranking') {
+      const lista = rankingPedidos(rankingPedidosDados, Date.now());
+      textoDm = lista.length
+        ? '🎵 **Ranking da galera — quem mais pediu na semana**\n' +
+          lista.map((x, i) => (i + 1) + '. **' + (x.nome || x.userId) + '** — ' + x.total + ' pedido(s)').join('\n')
+        : '🎵 Ninguem pediu musica essa semana ainda.';
+    } else {
+      textoDm = (session.current ? '🎵 Tocando: **' + session.current.title + '**\n' : '⏹️ Nada tocando agora.\n') +
+        (session.queue.length
+          ? session.queue.slice(0, 15).map((t, i) => (i + 1) + '. ' + t.title).join('\n')
+          : 'Fila vazia depois dessa.');
+    }
+    try {
+      const usuario = await client.users.fetch(userId);
+      await usuario.send(textoDm.slice(0, 1950));
+      avisar('🎙️ **' + nome + '**, mandei no seu privado.');
+    } catch (_) { avisar(textoDm.slice(0, 1500)); }
+    return;
+  }
+  if (cmd.acao === 'salvarFila') {
+    if (!session.current && !session.queue.length) { avisar('💾 A fila ta vazia, **' + nome + '**.'); return; }
+    let dados = listaPermanenteDados, salvas = 0;
+    for (const item of itensSalvarFila(session)) {
+      const r = adicionarItemLista(dados, userId, { ...item, guardadoPorNome: nome }, Date.now());
+      if (r.ok) { dados = r.dados; salvas++; }
+    }
+    listaPermanenteDados = dados;
+    persistirListaPermanente();
+    avisar('💾 **' + nome + '**, salvei **' + salvas + ' musica(s)** da fila na sua lista permanente.');
+    return;
+  }
+  if (cmd.acao === 'embaralhar') {
+    if (!chefe) { avisar('🔀 Embaralhar so o Pedrao_PH ou o Golem_Sinistro mexe, **' + nome + '**.'); return; }
+    if (!session.queue.length) { avisar('🔀 A fila ta vazia, **' + nome + '**.'); return; }
+    session.queue = embaralharArray(session.queue);
+    saveQueueState(guild.id);
+    enviarPainelMusica(session, session.current);
+    avisar('🔀 Fila embaralhada por voz de **' + nome + '** (' + session.queue.length + ' musicas).');
+    return;
+  }
+  if (cmd.acao === 'automatico') {
+    session.autoplay = !!cmd.ligado;
+    enviarPainelMusica(session, session.current);
+    if (session.autoplay && !session.current && !session.queue.length) playNext(guild.id);
+    avisar(session.autoplay
+      ? '🤖 Modo automatico **LIGADO**, pedido por voz de **' + nome + '**.'
+      : '🤖 Modo automatico **DESLIGADO**, pedido por voz de **' + nome + '**.');
+    return;
+  }
+  if (cmd.acao === 'votarPular') {
+    if (!session.current) { avisar('🗳️ Nao tem musica tocando pra votar, **' + nome + '**.'); return; }
+    session.votosPular = session.votosPular || new Set();
+    session.votosPular.add(userId);
+    const precisa = votosNecessarios(humanosNoCanalVoz(session));
+    const votos = session.votosPular.size;
+    enviarPainelMusica(session, session.current);
+    if (votos >= precisa) {
+      session.trocaManual = true;
+      session.player.stop();
+      avisar('🗳️ Votação passou (' + votos + '/' + precisa + '): pulando, voto por voz de **' + nome + '**.');
+    } else {
+      avisar('🗳️ Voto por voz de **' + nome + '**: **' + votos + '/' + precisa + '** pra pular.');
+    }
+    return;
+  }
+  if (cmd.acao === 'continua' && session.silencioAtivo) {
+    session.silencioAtivo = false;
+    session.volume = session.volumeAntesSilencio || 100;
+    aplicarVolume(session); salvarVolume(session);
+    enviarPainelMusica(session, session.current);
+    avisar('🔊 Voltei o volume pra **' + session.volume + '%**, **' + nome + '**.');
+    return;
+  }
+  if (await executarExtrasVoz(session, guild, userId, nome, chefe, donoMusica, cmd, avisar)) return;
   if (!session.current || !donoMusica) return;
+  if (cmd.acao === 'repetir') {
+    session.repeticao = ['off', 'musica', 'fila'].includes(cmd.modo) ? cmd.modo : 'musica';
+    salvarMusicaConfig(session);
+    enviarPainelMusica(session, session.current);
+    const nomesRep = { off: 'DESLIGADO', musica: 'esta música', fila: 'a fila inteira' };
+    avisar('🔁 Repetir: **' + nomesRep[session.repeticao] + '**, pedido por voz de **' + nome + '**.');
+    return;
+  }
+  if (cmd.acao === 'avancar') {
+    const pos = buscarNaMusica(session, guild.id, Number(cmd.segundos) || 10);
+    avisar((cmd.segundos > 0 ? '⏩ Avançando' : '⏪ Voltando') + ' pra ' + formatarTempo(pos) +
+      ', pedido por voz de **' + nome + '**.');
+    return;
+  }
   if (cmd.acao === 'proxima') { session.trocaManual = true; session.player.stop(); avisar('🎙️ Próxima, pedido por voz de **' + nome + '**.'); }
   else if (cmd.acao === 'pausa') {
     session.player.pause(); session.pausado = true;
@@ -6558,6 +8645,41 @@ async function executarComandoVoz(session, guild, userId, cmd) {
     enviarPainelMusica(session, session.current);
   } else if (cmd.acao === 'anterior') { voltarAnterior(session, guild.id); }
   else if (cmd.acao === 'parar') { destroySession(guild.id); }
+}
+async function procurarPorTrechoCantado(session, guild, userId, texto) {
+  const membro = guild.members.cache.get(userId);
+  const nome = membro ? membro.user.username : 'alguem';
+  const avisar = (msg) => {
+    if (session.textChannel) enviarTemporario(session.textChannel, msg, TEMPO_AVISO.curto).catch(() => {});
+  };
+  const letra = String(texto || '').replace(/\s+/g, ' ').trim();
+  if (letra.length < 8) {
+    avisar('🎙️ **' + nome + '**, ouvi pouco trecho. Fala "Golem, que musica e essa?" e canta um pedaco maior da letra.');
+    return;
+  }
+  try {
+    const tracks = await resolveTracks(letra + ' musica');
+    if (!tracks.length) throw new Error('nada');
+    const faixa = tracks[0];
+    faixa.pedidoPor = userId; faixa.pedidoPorNome = nome;
+    registrarPedido(userId, nome);
+    const estavaParado = !session.current && !session.queue.length;
+    session.queue.push(faixa);
+    saveQueueState(guild.id);
+    const foto = faixa.thumbnail || thumbYouTube(faixa.url);
+    if (session.textChannel) {
+      const embed = new EmbedBuilder().setColor(0xdc2626)
+        .setTitle('🎤 Achei pelo trecho que voce cantou')
+        .setDescription('**' + faixa.title + '**\nOuvi: "' + letra.slice(0, 120) + '"\nPedido por voz de **' + nome + '**');
+      if (foto) embed.setThumbnail(foto);
+      enviarTemporario(session.textChannel, { embeds: [embed] }, TEMPO_AVISO.curto).catch(() => {});
+    }
+    if (estavaParado) playNext(guild.id);
+    else enviarPainelMusica(session, session.current);
+  } catch (e) {
+    avisar('🎙️ **' + nome + '**, nao achei musica com esse trecho: "' + letra.slice(0, 80) +
+      '". Tenta cantar um pedaco maior da letra (so melodia/desafinado e mais dificil).');
+  }
 }
 function voltarAnterior(session, guildId) {
   const hist = session.historico || [];
@@ -6659,6 +8781,7 @@ function menuMusica() {
       .setPlaceholder('☰ Menu do Golem — escolhe uma opção')
       .addOptions(
         { label: 'Histórico', value: 'historico', emoji: '🕘', description: 'Últimas tocadas: tocar de novo ou guardar' },
+        { label: 'Músicas preferidas', value: 'preferidas', emoji: '⭐', description: 'Suas mais tocadas/guardadas: ver e tocar' },
         { label: 'Salvar fila na minha lista', value: 'salvar_fila', emoji: '💾', description: 'Guarda a atual e a fila na sua lista permanente' },
         { label: 'Modo live ligar/desligar', value: 'modo_live', emoji: '🔴', description: 'Volume abaixa sozinho quando o dono fala' },
         { label: 'Ranking da galera', value: 'ranking_pedidos', emoji: '🎵', description: 'Quem mais pediu música na semana' },
@@ -6668,6 +8791,16 @@ function menuMusica() {
         { label: 'Ranking do servidor', value: 'ranking', emoji: '🏆', description: 'Quem tem mais XP' },
         { label: 'Regras do servidor', value: 'regras', emoji: '📜', description: 'As 12 regras e os castigos' },
         { label: 'Promoções de jogos', value: 'promocoes', emoji: '🎮', description: 'Ofertas e jogos grátis de hoje' },
+        { label: 'Karaokê no canal', value: 'karaoke', emoji: '🎤', description: 'Letra acompanhando a música no canal' },
+        { label: 'Duelo de DJs', value: 'duelo', emoji: '⚔️', description: 'Galera vota qual das próximas toca' },
+        { label: 'Resumo da noite', value: 'resumo_noite', emoji: '🌙', description: 'O que mais tocou e quem mais pediu' },
+        { label: 'Placar da live', value: 'placar_live', emoji: '🏆', description: 'Quem mais interage durante a live' },
+        { label: 'Clipar este momento', value: 'clipar', emoji: '✂️', description: 'Guarda o momento pros cortes' },
+        { label: 'Música do dia', value: 'musica_dia', emoji: '📅', description: 'A escolhida de hoje pro servidor' },
+        { label: 'Quem está ouvindo', value: 'quem_ouvindo', emoji: '👂', description: 'Lista de quem está no canal de voz' },
+        { label: 'Adivinha a música', value: 'adivinha', emoji: '❓', description: 'Toca 5s e a galera chuta, com placar' },
+        { label: 'Rádio do servidor', value: 'radio', emoji: '📻', description: 'Programação por horário (chefes ligam)' },
+        { label: 'Extras ligar/desligar', value: 'extras', emoji: '⚙️', description: 'Liga/desliga cada extra (só chefes)' },
         { label: 'Ajuda / comandos', value: 'ajuda', emoji: '❓', description: 'O que dá pra pedir pro Golem' },
       ),
   );
@@ -7037,6 +9170,19 @@ async function tratarInteracao(interaction) {
     playNext(interaction.guild.id);
     return interaction.reply({ content: '⭐ Tocando: **' + faixa.title + '**', ephemeral: true });
   }
+  if (interaction.isStringSelectMenu() && interaction.customId === 'mus_extras') {
+    const chefe = ehChefe({ guild: interaction.guild, author: interaction.user, member: interaction.member });
+    if (!chefe) return interaction.reply({ content: 'Extras só um chefe liga/desliga.', ephemeral: true });
+    const chave = interaction.values[0];
+    if (!(chave in EXTRAS_PADRAO)) return interaction.reply({ content: 'Extra desconhecido.', ephemeral: true });
+    extrasDados.config[chave] = !extraLigado(chave);
+    salvarExtras();
+    return interaction.update(payloadExtrasToggles()).catch(() => {});
+  }
+  if (interaction.isButton() && /^mus_(duelo|batalha|enquete):/.test(interaction.customId)) {
+    const partes = interaction.customId.split(':');
+    return votarExtras(interaction, partes[0].slice(4), Number(partes[1]));
+  }
   const escolhaMenu = (interaction.isStringSelectMenu() && interaction.customId === 'mus_menu')
     ? interaction.values[0]
     : (interaction.customId && interaction.customId.startsWith('mus_menu:'))
@@ -7046,6 +9192,30 @@ async function tratarInteracao(interaction) {
     const session = sessions.get(interaction.guild.id);
     const chefe = ehChefe({ guild: interaction.guild, author: interaction.user, member: interaction.member });
     try {
+      if (escolha === 'extras') {
+        if (!chefe) return interaction.reply({ content: 'Extras só um chefe liga/desliga.', ephemeral: true });
+        return interaction.reply({ ...payloadExtrasToggles(), ephemeral: true });
+      }
+      if (['karaoke','duelo','resumo_noite','placar_live','clipar','musica_dia','quem_ouvindo','adivinha','radio'].includes(escolha)) {
+        const mapaAcao = { resumo_noite: 'resumoNoite', placar_live: 'placarLive',
+          musica_dia: 'musicaDoDia', quem_ouvindo: 'quemOuvindo' };
+        const acao = mapaAcao[escolha] || escolha;
+        if (!session && !['resumoNoite','placarLive','radio'].includes(acao)) {
+          return interaction.reply({ content: 'Não tem sessão de música agora.', ephemeral: true });
+        }
+        const sessao = session || { queue: [], historico: [], textChannel: interaction.channel };
+        const donoMusica = !sessao.current || !sessao.current.pedidoPor ||
+          sessao.current.pedidoPor === interaction.user.id || chefe;
+        await interaction.deferReply({ ephemeral: true }).catch(() => {});
+        const avisos = [];
+        await executarExtrasVoz(sessao, interaction.guild, interaction.user.id,
+          interaction.user.username, chefe, donoMusica, { acao },
+          (texto) => avisos.push(texto));
+        return interaction.editReply({ content: (avisos.join('\n') || 'Feito!').slice(0, 1900) }).catch(() => {});
+      }
+      if (escolha === 'preferidas') {
+        return interaction.reply({ ...payloadPreferidas(interaction.user.id), ephemeral: true });
+      }
       if (escolha === 'historico') {
         if (!session) return interaction.reply({ content: 'Nao tem sessao de musica agora.', ephemeral: true });
         return interaction.reply({ ...payloadHistorico(session), ephemeral: true });
@@ -7072,7 +9242,8 @@ async function tratarInteracao(interaction) {
         salvarMusicaConfig(session);
         if (session.modoLive) {
           await interaction.deferReply({ ephemeral: true }).catch(() => {});
-          try { await garantirEscuta(session, interaction.guild); }
+          garantirReconhecedor().catch(() => {});
+        try { await garantirEscuta(session, interaction.guild); }
           catch (e) {
             session.modoLive = false; salvarMusicaConfig(session);
             return interaction.editReply({ content: '⚠️ Nao consegui escutar o canal pra saber quando o dono fala: ' + e.message }).catch(() => {});
@@ -7217,6 +9388,32 @@ async function tratarInteracao(interaction) {
     return;
   }
   if (!interaction.isButton() || !interaction.customId.startsWith('mus_')) return;
+  if (interaction.customId.startsWith('mus_dm_tocar:') ||
+      interaction.customId.startsWith('mus_dm_guardar:')) {
+    const tocarDeNovo = interaction.customId.startsWith('mus_dm_tocar:');
+    const dados = dmTocando.get(interaction.customId.split(':')[1]);
+    if (!dados) return interaction.reply({ content: 'Essa musica ja passou. Pergunta de novo: "Golem, o que esta tocando?"', ephemeral: true });
+    if (!tocarDeNovo) {
+      const r = adicionarItemLista(listaPermanenteDados, interaction.user.id, {
+        url: dados.url, tocarUrl: dados.url, titulo: dados.title,
+        thumbnail: dados.thumbnail, tipo: 'musica',
+        guardadoPorNome: interaction.user.username,
+      }, Date.now());
+      if (r.ok) { listaPermanenteDados = r.dados; persistirListaPermanente(); }
+      return interaction.reply({ content: r.ok
+        ? (r.jaExistia ? '📌 Ja tava na sua lista permanente: **' : '📌 Guardada na sua lista permanente: **') + r.item.titulo + '**'
+        : 'Nao consegui guardar essa agora. Sua lista pode estar cheia.', ephemeral: true });
+    }
+    const sessao = sessions.get(dados.guildId);
+    if (!sessao) return interaction.reply({ content: 'O Golem nao ta tocando nada agora no servidor.', ephemeral: true });
+    sessao.queue.push({ title: dados.title, url: dados.url, thumbnail: dados.thumbnail,
+      pedidoPor: interaction.user.id, pedidoPorNome: interaction.user.username });
+    registrarPedido(interaction.user.id, interaction.user.username);
+    saveQueueState(dados.guildId);
+    if (!sessao.current) playNext(dados.guildId);
+    else enviarPainelMusica(sessao, sessao.current);
+    return interaction.reply({ content: '▶️ Na fila pra tocar de novo: **' + dados.title + '**', ephemeral: true });
+  }
   const session = sessions.get(interaction.guild.id);
   const chefe = ehChefe({ guild: interaction.guild, author: interaction.user, member: interaction.member });
   const dono = !session || !session.current || !session.current.pedidoPor || session.current.pedidoPor === interaction.user.id || chefe;
@@ -7905,6 +10102,7 @@ function coletarEstado() {
     presenca: (typeof presencaDados === 'object' && presencaDados) ? presencaDados : {},
     convites: (typeof convitesDados === 'object' && convitesDados) ? convitesDados : {},
     listaPermanente: listaPermanenteDados, // v83: listas por usuario sincronizam entre PCs
+    bloqueadas: bloqueadasDados, // v87: "essa nao" por usuario sincroniza entre PCs
   };
 }
 async function acharMsgEstado() {
@@ -7926,7 +10124,7 @@ async function publicarEstado() {
     // v69: hash sem timestamps/posicao; igual ao ultimo = nao publica
     const hashBase = JSON.stringify({ xp: estado.xp, filaAtual: estado.fila && estado.fila.current && estado.fila.current.url,
       fila: estado.fila && (estado.fila.queue || []).map((t) => t.url), meme: estado.ultimoMeme,
-      promo: estado.promocoesUltimo, cortes: estado.cortesPostados, presenca: estado.presenca, convites: estado.convites, listaPermanente: estado.listaPermanente });
+      promo: estado.promocoesUltimo, cortes: estado.cortesPostados, presenca: estado.presenca, convites: estado.convites, listaPermanente: estado.listaPermanente, bloqueadas: estado.bloqueadas });
     const hash = require('crypto').createHash('sha1').update(hashBase).digest('hex');
     if (hash === ultimoHashEstado) { console.log('[SYNC] Estado igual ao ultimo publicado; nao republico.'); return; }
     const anexo = { attachment: Buffer.from(JSON.stringify(estado), 'utf8'), name: 'estado.json' };
@@ -8043,6 +10241,10 @@ async function baixarEMesclarEstado() {
     if (remoto.listaPermanente && typeof remoto.listaPermanente === 'object') {
       listaPermanenteDados = mesclarListaPermanente(listaPermanenteDados, remoto.listaPermanente);
       try { salvarListaPermanenteArquivo(listaPermanenteDados); } catch (e) {}
+    }
+    if (remoto.bloqueadas && typeof remoto.bloqueadas === 'object') {
+      bloqueadasDados = mesclarBloqueadas(bloqueadasDados, remoto.bloqueadas);
+      try { fs.writeFileSync(bloqueadasPath, JSON.stringify(bloqueadasDados, null, 2)); } catch (e) {}
     }
     console.log('[SYNC] Mescla pronta. Arquivos locais continuam como backup.');
   } catch (e) {
@@ -8403,7 +10605,11 @@ async function loginComFallbackPresenca() {
   }
 }
 iniciarVigiaCodigo(); // atualizou o arquivo no PC = reinicia sozinho
-loginComFallbackPresenca().catch((err) => {
+loginComFallbackPresenca().then(() => {
+  // Reconhecedor de fala: baixa sozinho na primeira vez (gratuito, MIT),
+  // sem ninguem instalar nada na mao. Depois fica na pasta whisper/.
+  garantirReconhecedor().catch(() => {});
+}).catch((err) => {
   console.error('[ERRO LOGIN] Nao foi possivel autenticar o bot:', err.message);
   process.exit(1);
 });
