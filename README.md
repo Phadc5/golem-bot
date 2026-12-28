@@ -50,17 +50,15 @@
 ---
 
 <!-- AUTO:NOVIDADES:INICIO -->
-## 🆕 Novidades da versão atual — v79
+## 🆕 Novidades da versão atual — v80
 
 > 🤖 Quem atualizou esta página foi o próprio Golem: quando uma versão nova sai, ele mesmo traz a novidade para cá. Um robô lê o `versao.json` deste repositório de hora em hora (e na hora em que sai versão nova) e reescreve esta seção. A versão de hoje é a do selo no topo.
 
-### ✨ O que chegou na v79
+### ✨ O que chegou na v80
 
-- 🎵 **Painel Tocando agora sem spam**: o painel não some mais, os controles aparecem sem precisar digitar `fila` e os avisos de online/atualização não se repetem a cada reinício.
-- 📋 **Playlist inteira**: playlist entra completa, até 500 músicas, e colar só o link no canal de pedir música já toca — playlist ou música única, o Golem diferencia.
-- 🔊 **Volume até 400%** para todo mundo na chamada, com painel para aumentar, diminuir e mutar deslizando.
-- 🔄 **Atualização e revezamento entre PCs corrigidos**: manifesto com endereço de atualização, cada PC com seu sinal e o principal cedendo para o outro sem briga de versão.
-- 🎮 **Promoções corrigidas**: erros do card de promoção resolvidos.
+- 🔄 **Revezamento com pedido de passagem**: quem liga o Golem agora assume o comando e o outro PC cede sozinho, sem ficar preso de reserva enquanto o outro estiver ligado.
+- 🎮 **Card de promoção corrigido**: o card gigante de promoção voltou a ser gerado sem erro.
+- 🧩 **Campo recusado pelo Discord removido**: os painéis novos não mandam mais o campo que o Discord rejeitava.
 <!-- AUTO:NOVIDADES:FIM -->
 
 ---

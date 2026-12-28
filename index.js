@@ -103,7 +103,7 @@ const SO_NUVEM = MODO === 'nuvem';
 const SO_PC = MODO === 'pc';
 
 // ===== v67: versao, atualizacao com aviso e revezamento entre PCs =====
-const VERSAO_ATUAL = 79;
+const VERSAO_ATUAL = 80;
 // TROCAR se o repositorio mudar: manifesto publico {versao, url, notas}
 const URL_ATUALIZACAO = process.env.GOLEM_URL_ATUALIZACAO || 'https://raw.githubusercontent.com/Phadc5/golem-bot/main/versao.json';
 const NOME_PC = require('os').hostname();
@@ -125,7 +125,9 @@ let syncEstadoIntervalo = null;
 let publicandoEstado = false;
 let ultimoMemeAtual = ''; // espelho em memoria do ultimo-meme.txt (pra mescla)
 let ultimoHashEstado = ''; // v69: nao republica estado igual
-let jaAnunciouPrincipal = false; // v69: anuncio de assumir 1x por processo
+let jaAnunciouPrincipal = false;
+let assumiuPrincipalEm = 0; // v80: pedido de comando so vale se mais novo que isto
+let pediuComandoAoLigar = false; // v69: anuncio de assumir 1x por processo
 let erroAtualizacaoLogado = false; // v69: falha de manifesto loga 1x e recua
 let ultimaChecagemAtualizacao = 0;
 
@@ -1275,7 +1277,7 @@ function filtroZoomPromo(deal, fontfile) {
     f += seta('<', 36);
     f += seta('>', W - 175);
   }
-  return f + ' [out]';
+  return f + '[out]';
 }
 
 function executarFfmpegPromo(args) {
@@ -3472,7 +3474,8 @@ async function enviarContainer(canal, container, embedFallback, bannerArquivo, o
   try {
     if (!ContainerBuilder || !MessageFlags || !MessageFlags.IsComponentsV2) throw new Error('sem Components V2');
     const payload = { components: [container], flags: MessageFlags.IsComponentsV2 };
-    if (opcoes && opcoes.content) { payload.content = opcoes.content; payload.allowedMentions = opcoes.allowedMentions || { parse: [] }; }
+    // v80: Components V2 recusa campo content (legado); texto vai no container.
+    if (opcoes && opcoes.allowedMentions) payload.allowedMentions = opcoes.allowedMentions;
     if (bannerArquivo && AttachmentBuilder) {
       payload.files = [new AttachmentBuilder(path.join(__dirname, 'banners', bannerArquivo), { name: bannerArquivo })];
     }
@@ -4841,7 +4844,7 @@ async function atualizarCanalStatus(guild, forcar, opcoes) {
     if (msg && incremental) { msgStatusPorGuild.set(guild.id, msg); return true; }
     if (msg) {
       try {
-        msg = await msg.edit({ content: '', embeds: [], components: [container], flags: MessageFlags.IsComponentsV2 });
+        msg = await msg.edit({ embeds: [], components: [container], flags: MessageFlags.IsComponentsV2 });
       } catch (e) {
         try { msg = await msg.edit({ content: '', components: [], embeds: [embed] }); }
         catch (e2) { await msg.delete().catch(() => {}); msg = null; }
@@ -5757,7 +5760,7 @@ function painelMusicaPayload(track, session) {
   return {
     components: [container],
     flags: (MessageFlags && MessageFlags.IsComponentsV2) || 32768,
-    embeds: [], content: '',
+    embeds: [],
   };
 }
 
@@ -6259,6 +6262,40 @@ async function lerHeartbeats() {
 async function ultimoHeartbeat() {
   return heartbeatMaisRecenteOutroPC(await lerHeartbeats(), NOME_PC);
 }
+// v80: quem liga depois PEDE o comando (GOLEM-ASSUMIR) e o principal
+// cede. Antes quem ligava depois ficava de reserva pra sempre enquanto
+// o outro PC estivesse ligado, e o bot "nao funcionava" no PC novo.
+function lerPedidoAssumir(texto) {
+  const m = String(texto || '').match(/GOLEM-ASSUMIR pc=(\S+) versao=(\d+) ts=(\d+)/);
+  return m ? { pc: m[1], versao: parseInt(m[2], 10), ts: parseInt(m[3], 10) } : null;
+}
+async function ultimoPedidoAssumirOutroPC() {
+  if (!canalControle) return null;
+  let melhor = null;
+  try {
+    const msgs = await canalControle.messages.fetch({ limit: 50 });
+    for (const m of msgs.values()) {
+      if (!client.user || m.author.id !== client.user.id) continue;
+      const p = lerPedidoAssumir(m.content);
+      if (p && p.pc !== NOME_PC && (!melhor || p.ts > melhor.ts)) melhor = p;
+    }
+  } catch (e) { console.error('[REVEZAMENTO] Erro lendo pedido de comando:', e.message); }
+  return melhor;
+}
+function decidirCederPorPedido(pedido, assumiuEm, agora) {
+  if (!pedido || !pedido.pc || pedido.pc === NOME_PC) return false;
+  if (Number(pedido.ts) <= Number(assumiuEm || 0)) return false; // pedido velho
+  return (agora - Number(pedido.ts)) < 5 * 60 * 1000;
+}
+async function pedirComandoAoLigar() {
+  if (pediuComandoAoLigar || !canalControle) return;
+  pediuComandoAoLigar = true;
+  try {
+    await enviarComPrioridade(canalControle,
+      'GOLEM-ASSUMIR pc=' + NOME_PC + ' versao=' + VERSAO_ATUAL + ' ts=' + Date.now(), 'silencioso');
+    console.log('[REVEZAMENTO] Pedi o comando ao PC principal (liguei agora).');
+  } catch (e) { console.error('[REVEZAMENTO] Pedido de comando falhou:', e.message); }
+}
 async function mensagemHeartbeatPropria() {
   const lista = await lerHeartbeats();
   let melhor = null;
@@ -6289,6 +6326,10 @@ function cederComoReserva(outro) {
   console.log('[REVEZAMENTO] Outro PC principal detectado (' + outro.pc + ' v' + outro.versao +
     '): cedo o comando e fico de reserva pra nao duplicar.');
   try { for (const gid of [...sessions.keys()]) destroySession(gid, true); } catch (e) {}
+  // v80: apaga o proprio heartbeat pro outro assumir ja no proximo ciclo
+  // (sem esperar os 60s de heartbeat velho).
+  const meuHb = msgHeartbeat; msgHeartbeat = null;
+  if (meuHb && meuHb.delete) meuHb.delete().catch(() => {});
   definirPresenca();
 }
 // Limpa duplicados internos antigos (heartbeat/estado de reinicios passados),
@@ -6332,6 +6373,7 @@ function definirPresenca() {
 async function assumirComoPrincipal(motivo) {
   if (instanciaAtiva) return; // v69: idempotente, nao reassume em loop
   instanciaAtiva = true;
+  assumiuPrincipalEm = Date.now();
   definirPresenca();
   await baixarEMesclarEstado(); // v68: pega XP/fila/etc do outro PC antes de operar
   console.log('[REVEZAMENTO] Assumi como principal (' + motivo + ').');
@@ -6413,7 +6455,8 @@ async function iniciarRevezamento() {
   } else if (ultimo && ultimo.hb.pc !== NOME_PC && (agora - ultimo.hb.ts) < 60000) {
     instanciaAtiva = false;
     definirPresenca();
-    console.log('[REVEZAMENTO] Heartbeat fresco do PC ' + ultimo.hb.pc + ' (v' + ultimo.hb.versao + '). Fico de reserva.');
+    console.log('[REVEZAMENTO] Heartbeat fresco do PC ' + ultimo.hb.pc + ' (v' + ultimo.hb.versao + '). Fico de reserva e peco o comando.');
+    await pedirComandoAoLigar();
   } else {
     if (gate.acao === 'principal-com-aviso') {
       atualizacaoPendente = Math.max(atualizacaoPendente, sinal.versao);
@@ -6426,6 +6469,13 @@ async function iniciarRevezamento() {
   setInterval(async () => {
     try {
       if (instanciaAtiva) {
+        // v80: outro PC ligou agora e pediu o comando: cedo pra ele.
+        const pedido = await ultimoPedidoAssumirOutroPC();
+        if (decidirCederPorPedido(pedido, assumiuPrincipalEm, Date.now())) {
+          console.log('[REVEZAMENTO] PC ' + pedido.pc + ' ligou e pediu o comando: cedo pra ele.');
+          cederComoReserva(pedido);
+          return;
+        }
         // v79: se outro PC tambem virou principal, o perdedor do desempate
         // cede (antes principal nunca voltava a reserva = duplicacao).
         const outroHb = await ultimoHeartbeat();
