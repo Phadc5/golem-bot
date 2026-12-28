@@ -52,6 +52,8 @@
 <!-- AUTO:NOVIDADES:INICIO -->
 ## 🆕 Novidades da versão atual — v83
 
+> 🤖 Quem atualizou esta página foi o próprio Golem: quando uma versão nova sai, ele mesmo traz a novidade para cá. Um robô lê o `versao.json` deste repositório de hora em hora (e na hora em que sai versão nova) e reescreve esta seção. A versão de hoje é a do selo no topo.
+
 ### ✨ O que chegou na v83
 
 - 🎛️ **Golem Play profissional**: janela nova com status, versão, atualização e quem está no comando, botão grande de ligar e oito funções que funcionam de verdade — reiniciar, procurar atualização, abrir o #pedir-musica, abrir a pasta, ver erros, trocar chaves, ligar com o Windows e fazer backup — com registro do que aconteceu.
