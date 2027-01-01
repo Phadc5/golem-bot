@@ -52,13 +52,14 @@
 <!-- AUTO:NOVIDADES:INICIO -->
 ## 🆕 Novidades da versão atual — v213
 
+> 🤖 Quem atualizou esta página foi o próprio Golem: quando uma versão nova sai, ele mesmo traz a novidade para cá. Um robô lê o `versao.json` deste repositório de hora em hora (e na hora em que sai versão nova) e reescreve esta seção. A versão de hoje é a do selo no topo.
+
 ### ✨ O que chegou na v213 (v118–v213)
 
 - 🎙️ **Voz e painel**: pedido por voz tocando direto o primeiro resultado, sem lista de opções para clicar; comando só com "Golem" no começo.
 - 🎵 **Música**: busca e resolução refeitas, pré-carga das próximas, reserva SoundCloud com título limpo na busca e suporte opcional a arquivo local de cookies do YouTube (cookies-youtube.txt, nunca publicado).
 - 🩹 **Autocorreção segura** e dezenas de funções configuráveis no Menu > Extras, sem remover nada.
 - ⚠️ Honesto: o YouTube pode barrar o IP de quem roda o bot (bot-check); nesse caso a reserva entra e pode haver atraso. Sem promessa de zero corte.
-
 <!-- AUTO:NOVIDADES:FIM -->
 
 ---
